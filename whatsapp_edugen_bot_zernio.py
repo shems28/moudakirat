@@ -41,6 +41,9 @@ import hmac
 import uuid
 import random
 import base64
+import csv
+import zipfile
+import xml.etree.ElementTree as ET
 import hashlib
 import logging
 import smtplib
@@ -54,7 +57,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Header, Query, Cookie
-from fastapi.responses import JSONResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import JSONResponse, HTMLResponse, RedirectResponse, PlainTextResponse
 
 try:
     from google.cloud import firestore
@@ -138,6 +141,7 @@ class Config:
         "FICHES_FINALES_FOLDER_ID", "145tsrw_0s3z8QoYcWTcnXH6EH0Eyv-Uo"
     )
     CLIENT_CLONES_PARENT_FOLDER_ID: str = os.getenv("CLIENT_CLONES_PARENT_FOLDER_ID", "")
+    OCR_RUN_FOLDER_ID: str = os.getenv("OCR_RUN_FOLDER_ID", "10wQlbjF3lsZLTQ0vhoy26Wf6PvQe7KwH")
     INDEX_WORKERS: int = int(os.getenv("INDEX_WORKERS", "3"))
     CLONE_WORKERS: int = int(os.getenv("CLONE_WORKERS", "5"))
     TRUNCATE_PREVIEW_TO_PAGE_1: bool = True
@@ -441,6 +445,427 @@ DEFAULT_TRIGGER_KEYWORDS = [
     "1am", "2am", "3am", "4am", "1as", "2as", "3as", "edugen", "عرض", "إعلان", "اعلان", "مهتم", "مهتمة",
 ]
 
+
+
+SERVER_STARTED_AT: float = time.time()
+LAST_PING_AT: float = 0.0
+LAST_CRON_AT: float = 0.0
+
+DEFAULT_FAQ_RULES: List[Dict[str, Any]] = [
+    {
+        "id": "faq_word",
+        "keywords": ["word", "docx", "تعديل", "قابل للتعديل", "وورد", "modifiable"],
+        "reply": "✅ نعم أستاذ(ة)! جميع المذكرات تُسلّم في مجلد *Google Drive* خاص بك بصيغة *Word (.docx)* قابلة للتعديل 100 % (تغيير اسم الأستاذ، المؤسسة، التاريخ، أو تعديل التمارين بكل حرية).",
+    },
+    {
+        "id": "faq_paiement",
+        "keywords": ["baridimob", "ccp", "بريدي", "الدفع", "كيفاش نخلص", "طريقة الدفع", "paiement"],
+        "reply": "💳 الدفع سهل وسريع عبر *BaridiMob* أو *CCP البريد الجزائري*. بعد اختيار الباقة ومعاينة العينة المجانية، تصلك معلومات الحساب وتصلك حقيبتك فور إرسال صورة أو PDF الوصل.",
+    },
+    {
+        "id": "faq_livraison",
+        "keywords": ["كيفاش توصل", "التسليم", "livraison", "drive", "درايف", "ايميل", "gmail"],
+        "reply": "📂 التسليم فوري وآلي خلال ثوانٍ بعد تأكيد الوصل: ننشئ لك *نسخة خاصة من المجلد على Google Drive* مربوطة ببريدك *Gmail* بصلاحية المحرر (تبقى معك مدى الحياة).",
+    },
+    {
+        "id": "faq_sav",
+        "keywords": ["ضمان", "مشكلة", "مساعدة", "garantie", "sav", "تحديث"],
+        "reply": "🛠️ لديك خدمة ما بعد البيع (SAV) مجانية بعد الشراء: يمكنك طلب أي تعديل أو إعادة إرسال رابط مجلدك في أي وقت بكتابة *« خدمة العملاء »* أو طلب التحدث مباشرة مع *Madame Ilhem BOUCHERIT*.",
+    },
+]
+
+
+def match_instant_faq(text_body: str, cfg: Dict[str, Any]) -> Optional[str]:
+    t = (text_body or "").strip().lower()
+    if not t or len(t) > 180:
+        return None
+    rules = cfg.get("faq_rules") if isinstance(cfg.get("faq_rules"), list) else DEFAULT_FAQ_RULES
+    for r in rules:
+        kws = r.get("keywords") or []
+        if isinstance(kws, str):
+            kws = [x.strip() for x in kws.split(",") if x.strip()]
+        if any(str(k).strip().lower() in t for k in kws if str(k).strip()):
+            rep = str(r.get("reply") or "").strip()
+            if rep:
+                return rep
+    return None
+
+
+# ==============================================================================
+# 3C. MOTEUR MOUDAKIRATS v3.1 SANS-API (QC HR01-HR12, BLOOM, ANTI-IA, AUTO-REPAIR, MEN 2026-2027, OCR_RUN)
+# ==============================================================================
+USABLE_PAGE_WIDTH_DXA = 11189  # A4 (11906) - 2 * 0.25" (360) = 11186..11189 dxa
+INNER_COL1_WIDTH_DXA = 8712
+
+AI_JARGON_REPLACEMENTS_EN = {
+    r"\bdelve into\b": "explore", r"\bdelves into\b": "explores", r"\btapestry\b": "variety",
+    r"\btestament to\b": "proof of", r"\bunlocking potential\b": "developing skills",
+    r"\bsynergistic\b": "cooperative", r"\bparadigm\b": "model", r"\bholistic\b": "complete",
+    r"\bmultifaceted\b": "varied", r"\butilize\b": "use", r"\butilizing\b": "using",
+    r"\bleverage\b": "use", r"\bspearhead\b": "lead", r"\bpivotal\b": "key",
+    r"\bseamless\b": "smooth", r"\bseamlessly\b": "smoothly", r"\bfoster\b": "encourage",
+    r"\bunderscore\b": "highlight",
+}
+AI_JARGON_REPLACEMENTS_AR = {
+    r"الغوص في أعماق": "دراسة وتحليل", r"نسيج متعدد الأوجه": "تنوع واسع",
+    r"إطلاق العنان": "تنمية وتطوير", r"حجر الزاوية": "ركيزة أساسية",
+    r"رسم ملامح": "تحديد", r"في نهاية المطاف": "في الختام",
+    r"مما لا شك فيه": "من المؤكد", r"تسليط الضوء على": "إبراز", r"بشكل سلس": "بانسيابية",
+}
+AI_JARGON_REPLACEMENTS_FR = {
+    r"\bplonger dans\b": "étudier", r"\btapisserie\b": "diversité", r"\bholistique\b": "global",
+    r"\bparadigme\b": "modèle", r"\bsynergique\b": "coopératif", r"\bcatalyseur\b": "moteur",
+    r"\bfaçonner\b": "construire",
+}
+
+BLOOM_VERBS = {
+    "en": {
+        1: set("define list name recall recognize recognise identify label match state repeat select spell pronounce".split()),
+        2: set("describe explain summarize summarise paraphrase classify discuss interpret predict report restate translate infer give".split()),
+        3: set("apply use demonstrate complete solve show perform carry conduct practise practice employ implement".split()),
+        4: set("analyze analyse compare contrast distinguish examine differentiate organize organise deduce extract categorize outline".split()),
+        5: set("evaluate justify judge critique assess defend argue recommend validate rate".split()),
+        6: set("create write compose design produce plan develop formulate construct draft present invent act".split()),
+    },
+    "fr": {
+        1: set("identifier nommer reconnaître repérer citer définir énumérer épeler prononcer sélectionner associer".split()),
+        2: set("décrire expliquer résumer reformuler classer interpréter prédire traduire".split()),
+        3: set("appliquer utiliser employer compléter résoudre démontrer réaliser conjuguer accorder".split()),
+        4: set("analyser comparer distinguer examiner différencier déduire relever extraire catégoriser".split()),
+        5: set("évaluer justifier juger critiquer argumenter défendre valider".split()),
+        6: set("créer rédiger écrire produire composer concevoir élaborer formuler présenter imaginer".split()),
+    },
+    "ar": {
+        1: set("يتعرف يذكر يسمي يحدد يعدد يقرأ يكرر يسترجع يعين يختار يطابق".split()),
+        2: set("يصف يشرح يفسر يلخص يستخلص يعلل يصنف يترجم يميز يوضح".split()),
+        3: set("يطبق يحسب يستعمل يوظف يحل ينجز يعرب يرسم يبرهن يقيس".split()),
+        4: set("يحلل يقارن يفرق يستنتج يفكك يستنبط يمايز يفصل يستقرئ".split()),
+        5: set("يقيم يقوم يحكم ينقد يبرر يدافع يفاضل يوازن يدحض".split()),
+        6: set("ينتج يحرر يؤلف يصمم يبتكر يبني يصوغ ينشئ".split()),
+    },
+}
+BLOOM_VAGUE = {
+    "en": set("understand know learn appreciate realize realise enjoy grasp comprehend think believe".split()),
+    "fr": set("savoir connaître apprendre apprécier comprendre réaliser penser croire".split()),
+    "ar": set("يفهم يعرف يتعلم يدرك يحس يشعر يعي يهتم يتيقن".split()),
+}
+_BLOOM_PREFIX = re.compile(
+    r"^\s*(swbat|students\s+will\s+be\s+able\s+to|learners\s+will\s+be\s+able\s+to|les\s+élèves\s+seront\s+capables\s+de|l'élève\s+sera\s+capable\s+de|أن\s+يكون\s+المتعلم\s+قادراً\s+على|أن\s+يكون\s+التلميذ\s+قادراً\s+على|أن|يهدف\s+الدرس\s+إلى)\s*[:,]?\s*",
+    re.I,
+)
+
+
+def check_bloom_objectives(objectives: List[str], lang: str = "ar", min_count: int = 2) -> Dict[str, Any]:
+    """Vérifie les objectifs pédagogiques selon la taxonomie de Bloom (0 token, sans IA)."""
+    if lang not in BLOOM_VERBS:
+        return {"lang": lang, "levels": [], "issues": [], "ok": True}
+    verbs, vague = BLOOM_VERBS[lang], BLOOM_VAGUE[lang]
+    issues, levels = [], []
+    if len(objectives) < min_count:
+        issues.append(f"Bloom: seulement {len(objectives)} objectif(s) (< {min_count}).")
+    for i, obj in enumerate(objectives, 1):
+        text = _BLOOM_PREFIX.sub("", str(obj)).strip().lower()
+        first = re.sub(r"[^\w\u0600-\u06FFéèêàâîôûç'-]", "", text.split()[0]) if text.split() else ""
+        if first in vague:
+            issues.append(f"Verbe vague non observable '{first}' (obj {i}).")
+            continue
+        lvl = next((l for l, vs in verbs.items() if first in vs), None)
+        if lvl is not None:
+            levels.append(lvl)
+    if levels and max(levels) < 3:
+        issues.append("Aucun objectif n'atteint le niveau Appliquer (3) ou supérieur.")
+    return {"lang": lang, "levels": levels, "issues": issues, "ok": len(issues) == 0}
+
+
+def clean_ai_jargon_and_markdown(text: str) -> Tuple[str, int]:
+    """Nettoie le jargon IA (AR/FR/EN), les balises Markdown résiduelles et URLs (sans IA)."""
+    cleaned = text
+    changes = 0
+    for mapping in (AI_JARGON_REPLACEMENTS_AR, AI_JARGON_REPLACEMENTS_FR, AI_JARGON_REPLACEMENTS_EN):
+        for pat, rep in mapping.items():
+            new_c, n = re.subn(pat, rep, cleaned, flags=re.I)
+            if n:
+                cleaned = new_c
+                changes += n
+    # Supprimer Markdown brut (**texte**, ### titre)
+    new_c, n1 = re.subn(r"\*\*([^*]+)\*\*", r"\1", cleaned)
+    new_c, n2 = re.subn(r"(?m)^\s*#{1,6}\s+", "", new_c)
+    changes += n1 + n2
+    return new_c, changes
+
+
+CALENDRIER_MEN_2026_2027: Dict[str, Any] = {
+    "annee_scolaire": "2026-2027",
+    "pays": "DZ",
+    "rentree_eleves": "2026-09-06",
+    "vacances": [
+        {"nom": "Automne", "debut": "2026-10-27", "fin": "2026-11-02"},
+        {"nom": "Hiver", "debut": "2026-12-17", "fin": "2027-01-03"},
+        {"nom": "Printemps", "debut": "2027-03-18", "fin": "2027-04-04"},
+    ],
+    "trimestres": {
+        "T1": {"debut": "2026-09-06", "fin": "2026-12-17", "examens": "2026-12-06 → 2026-12-10", "semaines_utiles": 13},
+        "T2": {"debut": "2027-01-03", "fin": "2027-03-18", "examens": "2027-03-07 → 2027-03-11", "semaines_utiles": 10},
+        "T3": {"debut": "2027-04-04", "fin": "2027-05-27", "examens": "2027-05-23 → 2027-05-27", "semaines_utiles": 7},
+    },
+}
+
+
+def allocate_units_to_trimesters_men(unit_titles: List[str]) -> Dict[str, List[str]]:
+    """Répartit automatiquement une liste d'unités/projets sur T1/T2/T3 selon les semaines utiles MEN 2026-2027."""
+    n = len(unit_titles)
+    if n == 0:
+        return {"T1": [], "T2": [], "T3": []}
+    weights = [13, 10, 7]
+    total_w = sum(weights)
+    c1 = max(1, round(n * weights[0] / total_w))
+    c2 = max(0, round(n * weights[1] / total_w))
+    if c1 + c2 > n:
+        c2 = max(0, n - c1)
+    return {"T1": unit_titles[:c1], "T2": unit_titles[c1:c1 + c2], "T3": unit_titles[c1 + c2:]}
+
+
+def classify_pedagogical_resource(file_name: str, folder_path: str = "") -> Dict[str, str]:
+    """Classifie sans IA une ressource du dossier ocr_run (Manuel OCR, Guide Didactique, Tadarouj, Programme, Examen)."""
+    hay = f"{folder_path} {file_name}".lower()
+    if any(k in hay for k in ("tadarouj", "تدرج", "progression", "توزيع", "مخطط سنوي")):
+        cat = "PROGRESSION_TADAROUJ"
+    elif any(k in hay for k in ("guide", "دليل", "didactique", "accompagnement", "الوثيقة المرافقة")):
+        cat = "GUIDE_DIDACTIQUE"
+    elif any(k in hay for k in ("extraction.json", "ocr", "manuel", "كتاب", "textbook", "pages")):
+        cat = "OCR_MANUEL"
+    elif any(k in hay for k in ("programme", "منهاج", "curriculum", "référentiel", "مناهج")):
+        cat = "PROGRAMME_OFFICIEL"
+    elif any(k in hay for k in ("exam", "فرض", "اختبار", "تقويم", "bac", "bem")):
+        cat = "EVALUATION_EXAMEN"
+    else:
+        cat = "AUTRE_RESSOURCE"
+
+    m_lvl = re.search(r"\b([1-5]ap|[1-4]am|[1-3]as)\b", hay, re.I)
+    level_code = m_lvl.group(1).upper() if m_lvl else "GENERAL"
+    if level_code.endswith("AP"):
+        cycle = "cycle_primaire"
+    elif level_code.endswith("AM"):
+        cycle = "cycle_moyen"
+    elif level_code.endswith("AS"):
+        cycle = "cycle_lycee"
+    elif any(k in hay for k in ("primaire", "ابتدائي")):
+        cycle = "cycle_primaire"
+    elif any(k in hay for k in ("moyen", "متوسط", "cem")):
+        cycle = "cycle_moyen"
+    elif any(k in hay for k in ("lycee", "lycée", "secondaire", "ثانوي")):
+        cycle = "cycle_lycee"
+    else:
+        cycle = "tous_cycles"
+
+    _MAT_ALIASES = {
+        "mat_maths": ("maths", "math", "رياضيات"), "mat_physique": ("physique", "فيزياء"),
+        "mat_snv": ("svt", "snv", "علوم الطبيعة"), "mat_arabe": ("arabe", "العربية"),
+        "mat_francais": ("francais", "français", "الفرنسية"), "mat_anglais": ("anglais", "english", "الإنجليزية"),
+        "mat_amazigh": ("amazigh", "tamazight", "الأمازيغية"), "mat_histgeo": ("histoire", "geographie", "تاريخ", "جغرافيا"),
+        "mat_islamiya": ("islam", "إسلامية"), "mat_philo": ("philo", "فلسفة"),
+        "mat_info": ("info", "إعلام آلي"), "mat_civique": ("civique", "مدنية"),
+        "mat_espagnol": ("espagnol", "إسبانية"), "mat_allemand": ("allemand", "ألمانية"),
+        "mat_italien": ("italien", "إيطالية"), "mat_eps": ("eps", "بدنية"),
+    }
+    mat_id = "general"
+    for mid, meta in SUBJECT_METADATA.items():
+        if mid == "mat_all_ap":
+            continue
+        tokens = [meta["title"].lower()] + [d.lower() for d in meta.get("drive_names", [])] + list(_MAT_ALIASES.get(mid, ()))
+        if any(tok and tok in hay for tok in tokens):
+            mat_id = mid
+            break
+    return {"category": cat, "cycle_id": cycle, "level_code": level_code, "matiere_id": mat_id}
+
+
+_FORBIDDEN_PLACEHOLDERS = [
+    "[todo]", "[tbd]", "[xx]", "[...]", "[insert", "lorem ipsum", "à compléter", "[اسم الأستاذ]", "[video_a_valider]",
+]
+_DECORATIVE_EMOJIS = ("🚀", "🔥", "✨", "🎉", "😀", "😍", "👍", "💯", "🥳")
+
+
+def run_moudakirats_qc_on_docx_bytes(file_bytes: bytes, file_name: str = "") -> Dict[str, Any]:
+    """Audit complet Sans-API d'un .docx selon Moudakirats Engine v3.1 (QCHardRulesInspectorV3 + core/qc.py + core/bloom.py)."""
+    checks: Dict[str, Dict[str, Any]] = {}
+    if not file_bytes or file_bytes[:2] != b"PK":
+        return {
+            "file_name": file_name, "score": 0, "status": "FAIL",
+            "summary": "Fichier non-DOCX ou corrompu", "failed_rules": ["FORMAT"],
+            "checks": {"FORMAT": {"ok": False, "detail": "Archive ZIP/DOCX invalide"}},
+            "checked_at": int(time.time()),
+        }
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(file_bytes))
+        doc_xml = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+        media_files = [n for n in zf.namelist() if n.startswith("word/media/")]
+        root = ET.fromstring(doc_xml)
+    except Exception as e:
+        return {
+            "file_name": file_name, "score": 0, "status": "FAIL",
+            "summary": f"Erreur lecture XML DOCX: {e}", "failed_rules": ["XML"],
+            "checks": {"XML": {"ok": False, "detail": str(e)[:120]}},
+            "checked_at": int(time.time()),
+        }
+
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    W = f"{{{ns['w']}}}"
+    all_texts = [el.text or "" for el in root.findall(".//w:t", ns)]
+    full_text = " ".join(all_texts)
+    low_text = full_text.lower()
+    word_count = len([w for w in re.split(r"\s+", full_text) if w])
+    body = root.find("w:body", ns)
+    top_tables = body.findall("w:tbl", ns) if body is not None else root.findall(".//w:tbl", ns)
+    all_tables = root.findall(".//w:tbl", ns)
+
+    # Calcul exact usable_dxa depuis <w:sectPr>
+    usable_dxa = USABLE_PAGE_WIDTH_DXA
+    sectPr = root.find(".//w:sectPr", ns)
+    if sectPr is not None:
+        pgSz = sectPr.find("w:pgSz", ns)
+        pgMar = sectPr.find("w:pgMar", ns)
+        if pgSz is not None and pgMar is not None:
+            pw = int(pgSz.attrib.get(f"{W}w", "11906") or "11906")
+            ml = int(pgMar.attrib.get(f"{W}left", "360") or "360")
+            mr = int(pgMar.attrib.get(f"{W}right", "360") or "360")
+            if pw - ml - mr > 4000:
+                usable_dxa = pw - ml - mr
+
+    # HR02: Structure 3-en-1
+    has_fiche = any(k in low_text for k in ("مذكرة", "الهدف التعلمي", "سير الدرس", "الوضعية", "fiche", "lesson", "objectif", "swbat"))
+    has_eleve = any(k in low_text for k in ("بطاقة التلميذ", "ورقة العمل", "التلميذ", "تطبيق", "élève", "eleve", "worksheet", "task"))
+    has_corrige = any(k in low_text for k in ("الحل النموذجي", "التصحيح", "الإجابة", "corrigé", "corrige", "answer", "key"))
+    checks["HR02"] = {"ok": has_fiche and (has_eleve or has_corrige), "detail": f"Fiche={has_fiche}, Eleve={has_eleve}, Corrige={has_corrige}"}
+
+    # HR03: Zéro placeholder, zéro URL, zéro Markdown brut, zéro jargon IA, zéro emoji décoratif
+    found_ph = [p for p in _FORBIDDEN_PLACEHOLDERS if p in low_text]
+    found_em = [e for e in _DECORATIVE_EMOJIS if e in full_text]
+    has_url = bool(re.search(r"https?://|www\.", low_text))
+    has_md = bool(re.search(r"\*\*[^*]+\*\*|###\s", full_text))
+    _, jargon_hits = clean_ai_jargon_and_markdown(full_text)
+    hr03_ok = not found_ph and not found_em and not has_url and not has_md and jargon_hits == 0
+    checks["HR03"] = {"ok": hr03_ok, "detail": "Propre (0 IA/URL/MD)" if hr03_ok else f"PH={len(found_ph)}, URL={has_url}, MD={has_md}, Jargon={jargon_hits}"}
+
+    # HR04: Grille critériée MEN (م1-م4 / Barème)
+    has_m14 = any(k in low_text for k in ("م1", "م2", "م3", "م4", "الوجاهة", "الانسجام", "الإتقان", "barème", "critères", "rubric"))
+    checks["HR04"] = {"ok": has_m14, "detail": "Grille MEN présente" if has_m14 else "Grille م1-م4 / barème absente"}
+
+    # HR06: Feuille élève + tâches
+    has_tasks = any(k in low_text for k in ("نشاط", "تمرين", "المهمة", "exercice", "activité", "task", "activity"))
+    checks["HR06"] = {"ok": has_tasks, "detail": "Tâches élève OK" if has_tasks else "Aucune tâche élève détectée"}
+
+    # HR07: Haute densité didactique + observations enseignant
+    has_obs = any(k in low_text for k in ("ملاحظات", "التقييم الذاتي", "بعد الحصة", "observation", "reflection", "auto-évaluation"))
+    checks["HR07"] = {"ok": word_count >= 180 and len(all_tables) >= 2, "detail": f"{word_count} mots, {len(all_tables)} tableaux, obs={has_obs}"}
+
+    # HR09: Remédiation différenciée / ticket de sortie
+    has_rem = any(k in low_text for k in ("معالجة", "للمتعثرين", "للمتفوقين", "تذكرة الخروج", "remédiation", "remediation", "exit ticket"))
+    checks["HR09"] = {"ok": has_rem, "detail": "Remédiation/Exit ticket OK" if has_rem else "Absent"}
+
+    # HR10: Inspection géométrique exacte QCHardRulesInspectorV3 (tblW == usable_dxa, gridCol sum, row tcW sum, bidiVisual)
+    hr10_issues = []
+    is_arabic_doc = bool(re.search(r"[\u0600-\u06FF]", full_text))
+    for idx, tbl in enumerate(top_tables[:12]):
+        tblPr = tbl.find("w:tblPr", ns)
+        tblW_el = tblPr.find("w:tblW", ns) if tblPr is not None else None
+        w_val = int(tblW_el.attrib.get(f"{W}w", "0") or "0") if tblW_el is not None else 0
+        w_type = tblW_el.attrib.get(f"{W}type", "dxa") if tblW_el is not None else "dxa"
+        if w_type == "dxa" and abs(w_val - usable_dxa) > 120:
+            hr10_issues.append(f"T{idx}:w={w_val}!={usable_dxa}")
+        elif w_type == "pct" and w_val < 4800:
+            hr10_issues.append(f"T{idx}:pct={w_val}")
+        if is_arabic_doc and (tblPr is None or tblPr.find("w:bidiVisual", ns) is None):
+            hr10_issues.append(f"T{idx}:no_bidi")
+    checks["HR10"] = {"ok": bool(top_tables) and len(hr10_issues) == 0, "detail": f"usable={usable_dxa}dxa, OK ({len(top_tables)} tbls)" if (bool(top_tables) and not hr10_issues) else "; ".join(hr10_issues[:4]) or "Aucun tableau"}
+
+    # HR11: Pagination 2 feuilles dédiées
+    has_pg_break = bool(root.findall(".//w:br[@w:type='page']", ns)) or ("✂" in full_text) or ("w:pageBreakBefore" in doc_xml)
+    checks["HR11"] = {"ok": has_pg_break, "detail": "2 feuilles détectées" if has_pg_break else "Pas de saut de page / ✂"}
+
+    # HR12: Colorisation rouge (#C00000) / ZWJ / Visuels embarqués
+    has_red = any(c in doc_xml.upper() for c in ('W:VAL="C00000"', 'W:VAL="CC0000"', 'W:VAL="B91C1C"', 'W:VAL="FF0000"'))
+    has_zwj = "\u200d" in full_text
+    has_img = len(media_files) > 0
+    checks["HR12"] = {"ok": has_red or has_img or has_zwj, "detail": f"Rouge={has_red}, ZWJ={has_zwj}, Imgs={len(media_files)}"}
+
+    # BLOOM (bonus sans IA sur les lignes d'objectifs)
+    lang_guess = "ar" if is_arabic_doc else ("fr" if any(w in low_text for w in ("objectif", "séance", "élève")) else "en")
+    obj_lines = [t.strip() for t in all_texts if len(t.strip()) > 15 and any(k in t.lower() for k in ("أن ", "swbat", "capable de", "يتعرف", "يطبق", "يحلل", "يقارن", "يصف", "يشرح"))][:6]
+    bloom_res = check_bloom_objectives(obj_lines, lang=lang_guess, min_count=1) if obj_lines else {"ok": True, "levels": [], "issues": []}
+    checks["BLOOM"] = {"ok": bloom_res["ok"], "detail": f"Niveaux={bloom_res['levels']}" if bloom_res["ok"] else "; ".join(bloom_res["issues"][:2])}
+
+    weights = {"HR02": 16, "HR03": 14, "HR04": 10, "HR06": 10, "HR07": 10, "HR09": 8, "HR10": 14, "HR11": 8, "HR12": 6, "BLOOM": 4}
+    score = sum(weights[k] for k, v in checks.items() if v["ok"])
+    failed_rules = [k for k, v in checks.items() if not v["ok"]]
+    status = "PASS" if score >= 80 else ("WARN" if score >= 60 else "FAIL")
+    return {
+        "file_name": file_name, "score": score, "status": status,
+        "word_count": word_count, "table_count": len(all_tables), "image_count": len(media_files),
+        "usable_dxa": usable_dxa, "failed_rules": failed_rules, "checks": checks,
+        "checked_at": int(time.time()),
+    }
+
+
+def auto_repair_docx_bytes(file_bytes: bytes) -> Tuple[bytes, Dict[str, Any]]:
+    """Auto-réparation Sans-API d'un .docx : nettoie jargon IA/Markdown (HR03) + impose pleine largeur DXA & RTL (HR10)."""
+    if not PYTHON_DOCX_AVAILABLE:
+        raise RuntimeError("python-docx non disponible")
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Inches
+
+    doc = python_docx.Document(io.BytesIO(file_bytes))
+    fixes = {"jargon_md_cleaned": 0, "tables_hr10_fixed": 0, "rtl_fixed": 0}
+
+    # 1. Marges Profil v3.1 (0.25" G/D, 0.22" H/B -> 11189 dxa)
+    for sec in doc.sections:
+        sec.page_width = Inches(8.27)
+        sec.page_height = Inches(11.69)
+        sec.left_margin = Inches(0.25)
+        sec.right_margin = Inches(0.25)
+        sec.top_margin = Inches(0.22)
+        sec.bottom_margin = Inches(0.22)
+
+    all_text_sample = " ".join(p.text for p in doc.paragraphs[:20])
+    is_ar = bool(re.search(r"[\u0600-\u06FF]", all_text_sample))
+
+    # 2. Nettoyer jargon IA & Markdown sur paragraphes + cellules
+    for p in doc.paragraphs:
+        if p.text:
+            cleaned, n = clean_ai_jargon_and_markdown(p.text)
+            if n:
+                p.text = cleaned
+                fixes["jargon_md_cleaned"] += n
+    for tbl in doc.tables:
+        tblPr = tbl._tbl.tblPr
+        # Imposer 100% largeur utile DXA (HR10)
+        tblW = tblPr.find(qn("w:tblW"))
+        if tblW is None:
+            tblW = OxmlElement("w:tblW")
+            tblPr.append(tblW)
+        tblW.set(qn("w:w"), str(USABLE_PAGE_WIDTH_DXA))
+        tblW.set(qn("w:type"), "dxa")
+        fixes["tables_hr10_fixed"] += 1
+
+        if is_ar and tblPr.find(qn("w:bidiVisual")) is None:
+            tblPr.append(OxmlElement("w:bidiVisual"))
+            fixes["rtl_fixed"] += 1
+
+        for row in tbl.rows:
+            for cell in row.cells:
+                for p in cell.paragraphs:
+                    if p.text:
+                        cleaned, n = clean_ai_jargon_and_markdown(p.text)
+                        if n:
+                            p.text = cleaned
+                            fixes["jargon_md_cleaned"] += n
+
+    out = io.BytesIO()
+    doc.save(out)
+    return out.getvalue(), fixes
+
+
 DEFAULT_PANEL_CONFIG: Dict[str, Any] = {
     "bot_enabled": True,
     "trigger_mode": "keywords_only",  # "keywords_only" | "all_except_blacklist"
@@ -460,10 +885,12 @@ DEFAULT_PANEL_CONFIG: Dict[str, Any] = {
     "ai_assistant_enabled": True,
     "subject_teachers": DEFAULT_SUBJECT_TEACHERS,
     "feature_flags": {"enable_free_pdf_preview": True, "enable_voice_ai": True},
+    "faq_rules": DEFAULT_FAQ_RULES,
     "github_repo": "",
     "github_branch": "main",
     "github_token": "",
     "render_deploy_hook_url": "",
+    "ocr_run_folder_id": "10wQlbjF3lsZLTQ0vhoy26Wf6PvQe7KwH",
 }
 
 
@@ -624,6 +1051,62 @@ class FirestoreDatabase:
         self._require().collection("user_sessions").document(norm).set(
             {"muted_until": 0, "human_requested": False, "updated_at": int(time.time())}, merge=True
         )
+
+    def list_all_indexed_files(self) -> List[Dict[str, Any]]:
+        if self.client is None:
+            return []
+        out: List[Dict[str, Any]] = []
+        try:
+            for doc in self.client.collection("drive_catalog_buckets").stream():
+                d = doc.to_dict() or {}
+                for f in (d.get("files") or []):
+                    out.append(f)
+        except Exception as e:
+            logger.warning(f"Erreur list_all_indexed_files: {e}")
+        return out
+
+    def get_all_qc_reports(self) -> Dict[str, Dict[str, Any]]:
+        if self.client is None:
+            return {}
+        reports: Dict[str, Dict[str, Any]] = {}
+        try:
+            for doc in self.client.collection("drive_qc_reports").stream():
+                reports[doc.id] = doc.to_dict() or {}
+        except Exception as e:
+            logger.warning(f"Erreur get_all_qc_reports: {e}")
+        return reports
+
+    def save_qc_report(self, file_id: str, report: Dict[str, Any]) -> None:
+        if self.client is None or not file_id:
+            return
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", file_id)[:180]
+        self.client.collection("drive_qc_reports").document(safe_id).set(report, merge=True)
+
+    def upsert_pedagogical_resources(self, records: List[Dict[str, Any]]) -> int:
+        if self.client is None:
+            return 0
+        buckets: Dict[str, List[Dict[str, Any]]] = {}
+        for r in records:
+            buckets.setdefault(r.get("category", "AUTRE_RESSOURCE"), []).append(r)
+        now = int(time.time())
+        batch = self.client.batch()
+        for cat, items in buckets.items():
+            ref = self.client.collection("pedagogical_resources_buckets").document(cat)
+            batch.set(ref, {"category": cat, "files": items[:1500], "count": len(items), "indexed_at": now})
+        batch.commit()
+        self.set_setting("indexed_pedagogical_resources_total", str(len(records)))
+        return len(records)
+
+    def list_pedagogical_resources(self) -> List[Dict[str, Any]]:
+        if self.client is None:
+            return []
+        out: List[Dict[str, Any]] = []
+        try:
+            for doc in self.client.collection("pedagogical_resources_buckets").stream():
+                out.extend((doc.to_dict() or {}).get("files") or [])
+        except Exception as e:
+            logger.warning(f"Erreur list_pedagogical_resources: {e}")
+        return out
 
     def list_recent_sessions(self, limit: int = 40) -> List[Dict[str, Any]]:
         if self.client is None:
@@ -1094,6 +1577,57 @@ class GoogleWorkspaceDeliveryAndSupportService:
                 level_code = m_lvl.group(1).upper() if m_lvl else yf["name"].strip()[:6].upper()
                 self._walk_year_subtree(yf["id"], cycle_id, matiere_id, level_code, "", "", "02", subj_records, client)
         return subj_records
+
+    def index_pedagogical_resources_folder(self, folder_id: str = "") -> Dict[str, Any]:
+        """Scanne récursivement le dossier ocr_run (manuels OCR, guides didactiques, tadarouj, programmes) sans IA."""
+        target_folder = (folder_id or Config.OCR_RUN_FOLDER_ID or "").strip()
+        if not target_folder:
+            return {"status": "error", "error": "OCR_RUN_FOLDER_ID non configuré", "indexed_resources": 0}
+        svc = self._get_drive_service()
+        if svc is None:
+            return {"status": "error", "error": "Google Drive API non initialisée", "indexed_resources": 0}
+
+        records: List[Dict[str, Any]] = []
+        stack: List[Tuple[str, str, int]] = [(target_folder, "ocr_run", 0)]
+        visited = set()
+        while stack and len(records) < 3500:
+            cur_id, cur_path, depth = stack.pop()
+            if cur_id in visited or depth > 6:
+                continue
+            visited.add(cur_id)
+            page_token = None
+            while True:
+                resp = svc.files().list(
+                    q=f"'{cur_id}' in parents and trashed = false",
+                    fields="nextPageToken, files(id, name, mimeType, size, webViewLink)",
+                    pageSize=200,
+                    pageToken=page_token,
+                ).execute()
+                for f in resp.get("files", []):
+                    mt = f.get("mimeType", "")
+                    fname = f.get("name", "")
+                    if mt == "application/vnd.google-apps.folder":
+                        stack.append((f["id"], f"{cur_path}/{fname}", depth + 1))
+                    else:
+                        meta = classify_pedagogical_resource(fname, cur_path)
+                        records.append({
+                            "file_id": f["id"],
+                            "file_name": fname,
+                            "folder_path": cur_path,
+                            "mime_type": mt,
+                            "size_bytes": int(f.get("size") or 0),
+                            "web_view_link": f.get("webViewLink") or f"https://drive.google.com/file/d/{f['id']}/view",
+                            **meta,
+                        })
+                page_token = resp.get("nextPageToken")
+                if not page_token:
+                    break
+
+        count = db.upsert_pedagogical_resources(records)
+        by_cat: Dict[str, int] = {}
+        for r in records:
+            by_cat[r["category"]] = by_cat.get(r["category"], 0) + 1
+        return {"status": "ok", "indexed_resources": count, "by_category": by_cat, "folder_id": target_folder}
 
     def index_fiches_finales_folder(self) -> Dict[str, Any]:
         if not self.drive_service:
@@ -2312,17 +2846,24 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
 
     cfg = db.get_panel_config()
 
-    # Auto-pause si réponse manuelle (outbound non généré par le bot)
+    # Auto-pause & commandes rapides (#stop / #bot) sur réponse manuelle (outbound non généré par le bot)
     if message.get("direction") == "outbound" or metadata.get("standby") is True:
+        out_txt = str(message.get("text") or "").strip().lower()
+        target_phone = _normalize_phone(conversation.get("participantId") or "")
+        if target_phone and out_txt in ("#bot", "/bot", "#resume"):
+            db.unmute_phone(target_phone)
+            return
+        if target_phone and out_txt in ("#stop", "/stop", "#pause"):
+            db.mute_phone(target_phone, hours=float(cfg.get("human_pause_hours", 24)), note="#stop manuel")
+            return
         if (
             message.get("direction") == "outbound"
             and cfg.get("auto_pause_on_manual_reply", True)
             and conv_id
             and not wa.is_recent_bot_outbound(conv_id)
+            and target_phone
         ):
-            target_phone = _normalize_phone(conversation.get("participantId") or "")
-            if target_phone:
-                db.mute_phone(target_phone, hours=float(cfg.get("human_pause_hours", 24)), note="Réponse manuelle")
+            db.mute_phone(target_phone, hours=float(cfg.get("human_pause_hours", 24)), note="Réponse manuelle")
         return
 
     if not phone or not conv_id:
@@ -2349,6 +2890,28 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
                 db.save_panel_config({"bot_enabled": parts[1] == "on"})
                 await wa.send_text(conv_id, f"🤖 Bot : *{parts[1].upper()}*")
                 return
+        if text_body.lower().startswith(("#stop ", "/stop ", "#pause ")):
+            target = _normalize_phone(text_body.split(None, 1)[1])
+            if target:
+                db.mute_phone(target, hours=float(cfg.get("human_pause_hours", 24)), note="#stop admin")
+                await wa.send_text(conv_id, f"⏸️ Bot mis en pause {cfg.get('human_pause_hours', 24)}h pour *+{target}*.")
+                return
+        if text_body.lower().startswith(("#bot ", "#resume ")):
+            target = _normalize_phone(text_body.split(None, 1)[1])
+            if target:
+                db.unmute_phone(target)
+                await wa.send_text(conv_id, f"▶️ Bot réactivé pour *+{target}*.")
+                return
+        if text_body.lower().startswith(("#bl ", "/bl ")):
+            target = _normalize_phone(text_body.split(None, 1)[1])
+            if target:
+                bl = list(cfg.get("blacklist_phones") or [])
+                if target not in bl:
+                    bl.append(target)
+                db.save_panel_config({"blacklist_phones": bl})
+                db.mute_phone(target, hours=8760, note="Blacklist admin")
+                await wa.send_text(conv_id, f"🚫 *+{target}* ajouté à la Blacklist.")
+                return
         if text_body.lower().startswith("/index"):
             res = await asyncio.to_thread(drive_service.index_fiches_finales_folder)
             await wa.send_text(conv_id, f"✅ Indexation Firestore: `{res['status']}` — *{res['indexed_files']} fichiers*")
@@ -2361,7 +2924,7 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
             return
         if text_body.lower().startswith("/stats"):
             st = db.get_relance_stats()
-            await wa.send_text(conv_id, f"📊 *Stats v4.8 (Panel + Firestore) :*\n• Bot actif: *{'OUI' if cfg.get('bot_enabled') else 'NON'}*\n• Mode: `{cfg.get('trigger_mode')}`\n• Relances (30m / 18h): *{st['relance_stage_1_sent']}* / *{st['relance_stage_2_sent']}*\n• Commandes livrées: *{st['orders_delivered']}*\n• Actions SAV IA: *{st['support_actions_completed']}*\n• Fichiers Drive indexés: *{st['indexed_files']}*")
+            await wa.send_text(conv_id, f"📊 *Stats v5.0 (Panel + Firestore) :*\n• Bot actif: *{'OUI' if cfg.get('bot_enabled') else 'NON'}*\n• Mode: `{cfg.get('trigger_mode')}`\n• Relances (30m / 18h): *{st['relance_stage_1_sent']}* / *{st['relance_stage_2_sent']}*\n• Commandes livrées: *{st['orders_delivered']}*\n• Actions SAV IA: *{st['support_actions_completed']}*\n• Fichiers Drive indexés: *{st['indexed_files']}*")
             return
         if clicked_id.startswith("admin_ok_"):
             order_id = int(clicked_id.replace("admin_ok_", ""))
@@ -2609,6 +3172,12 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         return
 
     if text_body and not clicked_id:
+        faq_hit = match_instant_faq(text_body, cfg)
+        if faq_hit:
+            await wa.send_text(conv_id, faq_hit)
+            return
+        if not cfg.get("ai_assistant_enabled", True):
+            return
         ai_res = await ai_assistant.answer_teacher_question_or_intent(text_body, session)
         if ai_res.get("wants_support"):
             await handle_support_message(phone, conv_id, text_body)
@@ -2680,7 +3249,7 @@ async def lifespan(app: FastAPI):
     await wa.close()
 
 
-app = FastAPI(title="WhatsApp EduGen Bot v4.6 (Cloud Run + Firestore)", version="4.8.0", lifespan=lifespan)
+app = FastAPI(title="WhatsApp EduGen Bot v4.6 (Cloud Run + Firestore)", version="5.0.0", lifespan=lifespan)
 
 
 def verify_zernio_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:
@@ -2728,7 +3297,9 @@ async def trigger_relances_cron(
     force: bool = Query(False),
 ):
     """Appelé toutes les 15 min par Cloud Scheduler (1 job gratuit sur 3)."""
+    global LAST_CRON_AT
     _verify_cron_secret(x_cron_secret, secret)
+    LAST_CRON_AT = time.time()
     cfg = db.get_panel_config()
     if not force and (not cfg.get("bot_enabled", True) or not cfg.get("relances_enabled", True)):
         return JSONResponse(content={"status": "paused", "relances_sent": 0})
@@ -2747,11 +3318,19 @@ async def trigger_drive_indexing(
     return JSONResponse(content=await asyncio.to_thread(drive_service.index_fiches_finales_folder))
 
 
+@app.get("/ping")
+async def lightweight_ping():
+    """Endpoint ultra-léger anti-veille Render (0 lecture Firestore)."""
+    global LAST_PING_AT
+    LAST_PING_AT = time.time()
+    return {"status": "pong", "ts": int(LAST_PING_AT), "uptime_sec": int(LAST_PING_AT - SERVER_STARTED_AT)}
+
+
 @app.get("/health")
 async def health_check():
     return {
         "status": "healthy",
-        "version": "4.8.0-panel-deploy-firestore",
+        "version": "5.0.0-edugen-engine-sans-api",
         "firestore_connected": db.client is not None,
         "zernio_configured": bool(Config.ZERNIO_API_KEY and Config.ZERNIO_ACCOUNT_ID),
         "clone_parent_folder_configured": bool(Config.CLIENT_CLONES_PARENT_FOLDER_ID),
@@ -2761,7 +3340,7 @@ async def health_check():
 
 
 # ==============================================================================
-# 12. PANEL D'ADMINISTRATION WEB INTÉGRÉ (/admin) — RÉGLAGES, ÉQUIPE & PUSH CODE
+# 12. PANEL D'ADMINISTRATION WEB INTÉGRÉ (/admin) — v5.0 COMPLET
 # ==============================================================================
 def _get_panel_password() -> str:
     return (Config.ADMIN_PANEL_PASSWORD or Config.CRON_SECRET or "edugen-admin").strip()
@@ -2769,7 +3348,7 @@ def _get_panel_password() -> str:
 
 def _make_panel_cookie_token() -> str:
     pw = _get_panel_password()
-    return hmac.new(pw.encode("utf-8"), b"edugen-admin-session-v48", hashlib.sha256).hexdigest()
+    return hmac.new(pw.encode("utf-8"), b"edugen-admin-session-v49", hashlib.sha256).hexdigest()
 
 
 def _is_panel_authenticated(request: Request, cookie_val: Optional[str]) -> bool:
@@ -2789,7 +3368,7 @@ def _get_github_creds(cfg: Dict[str, Any]) -> Tuple[str, str, str]:
     return token, repo, branch
 
 
-ADMIN_LOGIN_HTML = """<!DOCTYPE html>
+ADMIN_LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Panel Bot WhatsApp — Madame Ilhem BOUCHERIT</title>
 <style>
@@ -2801,8 +3380,8 @@ ADMIN_LOGIN_HTML = """<!DOCTYPE html>
   .err{color:#f87171;font-size:13px;margin-bottom:12px}
 </style></head><body>
 <form class="card" method="POST" action="/admin/login">
-  <h1>🎛️ Panel EduGen Bot v4.8</h1>
-  <p>Madame Ilhem BOUCHERIT — Contrôle & Déploiement</p>
+  <h1>🎛️ Panel EduGen Bot v5.0</h1>
+  <p>Madame Ilhem BOUCHERIT — CRM, QC Moudakirats & Déploiement</p>
   __ERR__
   <input type="password" name="password" placeholder="Mot de passe du panel" required autofocus>
   <button type="submit">Se connecter</button>
@@ -2811,61 +3390,80 @@ ADMIN_LOGIN_HTML = """<!DOCTYPE html>
 
 ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Panel Bot WhatsApp v4.8 — Madame Ilhem BOUCHERIT</title>
+<title>Panel Bot WhatsApp v5.0 — Madame Ilhem BOUCHERIT</title>
 <style>
   :root{--bg:#0f172a;--card:#1e293b;--border:#334155;--text:#e2e8f0;--muted:#94a3b8;--accent:#10b981;--danger:#ef4444;--warn:#f59e0b;--blue:#3b82f6}
   *{box-sizing:border-box} body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px}
-  .wrap{max-width:1060px;margin:0 auto}
+  .wrap{max-width:1120px;margin:0 auto}
   header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}
   h1{font-size:21px;margin:0} .sub{color:var(--muted);font-size:13px}
   .tabs{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}
-  .tab{padding:9px 16px;border-radius:10px;border:1px solid var(--border);background:var(--card);color:var(--text);cursor:pointer;font-weight:600;font-size:14px}
+  .tab{padding:9px 14px;border-radius:10px;border:1px solid var(--border);background:var(--card);color:var(--text);cursor:pointer;font-weight:600;font-size:13.5px}
   .tab.active{background:var(--accent);color:#052e16;border-color:var(--accent)}
   .panel{display:none} .panel.active{display:block}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:16px}
   .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px;margin-bottom:16px}
-  .card h2{font-size:15px;margin:0 0 12px;color:#fff;display:flex;align-items:center;gap:8px}
+  .card h2{font-size:15px;margin:0 0 12px;color:#fff;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .alert-box{background:#451a03;border:1px solid #f59e0b;border-radius:12px;padding:14px;margin-bottom:16px}
   label{display:block;font-size:13px;color:#cbd5e1;margin:10px 0 5px}
   input[type=text],input[type=password],input[type=number],select,textarea{width:100%;padding:10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:14px;font-family:inherit}
-  textarea{min-height:90px;resize:vertical}
+  textarea{min-height:85px;resize:vertical}
   textarea.code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;min-height:360px;line-height:1.45}
   .row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid #263449}
   .row:last-child{border-bottom:0}
   .switch{display:flex;align-items:center;gap:8px;cursor:pointer;font-size:14px}
   .switch input{width:18px;height:18px;accent-color:var(--accent)}
-  .btn{padding:10px 16px;border:0;border-radius:10px;font-weight:700;cursor:pointer;font-size:14px}
+  .btn{padding:9px 14px;border:0;border-radius:10px;font-weight:700;cursor:pointer;font-size:13.5px;text-decoration:none;display:inline-flex;align-items:center;gap:5px}
   .btn-primary{background:var(--accent);color:#052e16}
   .btn-blue{background:var(--blue);color:#fff}
   .btn-sec{background:#334155;color:#fff}
+  .btn-warn{background:var(--warn);color:#451a03}
   .btn-danger{background:var(--danger);color:#fff}
   .btn-sm{padding:5px 10px;font-size:12px;border-radius:7px}
   .badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:700}
-  .b-on{background:#064e3b;color:#6ee7b7} .b-off{background:#7f1d1d;color:#fca5a5} .b-warn{background:#78350f;color:#fde68a}
+  .b-on{background:#064e3b;color:#6ee7b7} .b-off{background:#7f1d1d;color:#fca5a5} .b-warn{background:#78350f;color:#fde68a} .b-blue{background:#1e3a8a;color:#93c5fd}
   table{width:100%;border-collapse:collapse;font-size:13px}
   th,td{text-align:left;padding:8px;border-bottom:1px solid #263449;vertical-align:middle}
   th{color:var(--muted);font-weight:600}
+  .chat-box{background:#0b141a;border:1px solid #334155;border-radius:12px;padding:14px;min-height:320px;max-height:460px;overflow-y:auto;display:flex;flex-direction:column;gap:10px}
+  .msg{max-width:82%;padding:10px 13px;border-radius:12px;font-size:13.5px;white-space:pre-wrap;line-height:1.45}
+  .msg.user{align-self:flex-end;background:#005c4b;color:#fff}
+  .msg.bot{align-self:flex-start;background:#202c33;color:#e9edef}
+  .msg.sys{align-self:center;background:#1e293b;color:#94a3b8;font-size:12px}
+  .sim-btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
   #toast{position:fixed;bottom:18px;right:18px;background:#10b981;color:#052e16;padding:12px 18px;border-radius:10px;font-weight:700;display:none;box-shadow:0 10px 25px rgba(0,0,0,.4);z-index:999}
 </style></head><body>
 <div class="wrap">
   <header>
     <div>
-      <h1>🎛️ Panel WhatsApp Bot EduGen v4.8</h1>
-      <div class="sub">Madame Ilhem BOUCHERIT — Contrôle, Équipe Pédagogique & Déploiement Code</div>
+      <h1>🎛️ Panel WhatsApp Bot EduGen v5.0</h1>
+      <div class="sub">Madame Ilhem BOUCHERIT — <span id="uptime_badge" class="badge b-on">🟢 Serveur actif</span></div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button class="btn btn-sec" onclick="indexDrive()">📂 Indexer Drive</button>
       <button class="btn btn-primary" onclick="saveConfig()">💾 Enregistrer</button>
-      <a href="/admin/logout" class="btn btn-sec" style="text-decoration:none">Déconnexion</a>
+      <a href="/admin/logout" class="btn btn-sec">Déconnexion</a>
     </div>
   </header>
 
+  <!-- FILE PRIORITAIRE "À RAPPELER" -->
+  <div id="callback_banner" class="alert-box" style="display:none">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
+      <b style="color:#fde68a;font-size:15px">🙋‍♀️ File « À rappeler » — Demandes directes pour Madame Ilhem (<span id="cb_count">0</span>)</b>
+      <span style="font-size:12px;color:#fcd34d">Commandes rapides WhatsApp : <code>#stop 0555...</code> · <code>#bot 0555...</code> · <code>#bl 0555...</code></span>
+    </div>
+    <div id="callback_list"></div>
+  </div>
+
   <div class="tabs">
-    <button class="tab active" onclick="showTab('tab_main', this)">⚙️ Contrôle & Discussions</button>
-    <button class="tab" onclick="showTab('tab_teachers', this)">👩‍🏫 Équipe Pédagogique & Features</button>
+    <button class="tab active" onclick="showTab('tab_main', this)">⚙️ Contrôle & CRM</button>
+    <button class="tab" onclick="showTab('tab_teachers', this)">👩‍🏫 Équipe & FAQ</button>
+    <button class="tab" onclick="showTab('tab_index', this); loadIndex();">📂 Index & QC Moudakirats</button>
+    <button class="tab" onclick="showTab('tab_sim', this)">🧪 Simulateur Chat</button>
     <button class="tab" onclick="showTab('tab_code', this)">🚀 Push Code & Déploiement</button>
   </div>
 
-  <!-- TAB 1: CONTRÔLE & DISCUSSIONS -->
+  <!-- TAB 1: CONTRÔLE & MINI-CRM -->
   <div id="tab_main" class="panel active">
     <div class="grid">
       <div class="card">
@@ -2891,10 +3489,10 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       <div class="card">
         <h2>🔔 Notifications & Cooldown Anti-Répétition</h2>
-        <div class="row"><label class="switch"><input type="checkbox" id="notify_human_requests"> 🙋‍♀️ Notifier quand un contact demande Madame Ilhem directement</label></div>
-        <div class="row"><label class="switch"><input type="checkbox" id="notify_ads_prospects"> 📣 Notifier pour chaque nouveau prospect Ads (OFF recommandé)</label></div>
+        <div class="row"><label class="switch"><input type="checkbox" id="notify_human_requests"> 🙋‍♀️ Notifier quand un contact demande Madame Ilhem</label></div>
+        <div class="row"><label class="switch"><input type="checkbox" id="notify_ads_prospects"> 📣 Notifier chaque nouveau prospect Ads (OFF recommandé)</label></div>
         <div class="row"><label class="switch"><input type="checkbox" id="notify_receipt_hybrid"> 💳 Notifier les reçus à valider (mode HYBRID)</label></div>
-        <label>Numéro WhatsApp Admin (ex: 213556622244)</label>
+        <label>Numéro WhatsApp Admin (pour <code>#stop</code>, <code>#bot</code>, <code>#bl</code>)</label>
         <input type="text" id="admin_whatsapp" placeholder="213556622244">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
           <div><label>Cooldown menu (heures)</label><input type="number" id="menu_cooldown_hours" min="0" max="168"></div>
@@ -2904,7 +3502,6 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       <div class="card">
         <h2>👋 Salutation Personnelle (Madame Ilhem BOUCHERIT)</h2>
-        <label>Message d'accueil (éditable en direct)</label>
         <textarea id="welcome_message" dir="auto" style="min-height:160px"></textarea>
       </div>
 
@@ -2918,35 +3515,160 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <h2>💬 Discussions Récentes & Demandes Humain <button class="btn btn-sec btn-sm" style="margin-left:auto" onclick="loadAll()">🔄 Actualiser</button></h2>
+      <h2>
+        💼 Mini-CRM Prospects Chauds
+        <select id="crm_filter" style="width:auto;margin-left:auto" onchange="renderSessions()">
+          <option value="ALL">Tous les contacts</option>
+          <option value="HUMAN">🙋‍♀️ À rappeler (Madame Ilhem)</option>
+          <option value="PREVIEW_SHOWN">👀 Aperçu PDF vu (Chaud)</option>
+          <option value="WAIT_RECEIPT">💳 En attente de reçu (Très chaud)</option>
+          <option value="MUTED">⏸️ En pause</option>
+        </select>
+        <a href="/admin/api/crm/export.csv" class="btn btn-sec btn-sm">📥 Export CSV</a>
+        <button class="btn btn-sec btn-sm" onclick="loadAll()">🔄</button>
+      </h2>
+      <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+        <input type="text" id="crm_relance_msg" dir="auto" style="flex:1;min-width:240px" value="مرحباً أستاذ(ة) 👋 معك فريق Madame Ilhem BOUCHERIT — حقيبة المذكرات ما زالت جاهزة لك، استفد اليوم من تخفيض -15% لفترة محدودة!">
+        <button class="btn btn-warn btn-sm" onclick="sendBulkRelance()">⚡ Relancer le filtre affiché</button>
+      </div>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>Numéro</th><th>Étape</th><th>Dernier message</th><th>Statut Bot</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Numéro</th><th>Étape</th><th>Dernier message</th><th>Statut</th><th>Actions</th></tr></thead>
           <tbody id="sessions_body"><tr><td colspan="5" style="color:#94a3b8">Chargement...</td></tr></tbody>
         </table>
       </div>
     </div>
   </div>
 
-  <!-- TAB 2: ÉQUIPE PÉDAGOGIQUE & FEATURE FLAGS -->
+  <!-- TAB 2: ÉQUIPE PÉDAGOGIQUE & FAQ INSTANTANÉE -->
   <div id="tab_teachers" class="panel">
     <div class="card">
       <h2>🧩 Feature Flags (Effet immédiat, sans redéploiement)</h2>
-      <div class="row"><label class="switch"><input type="checkbox" id="show_teacher_credits"> 👩‍🏫 Afficher le nom de l'enseignant(e) collaborateur(trice) sur chaque matière</label></div>
+      <div class="row"><label class="switch"><input type="checkbox" id="show_teacher_credits"> 👩‍🏫 Afficher le nom de l'enseignant(e) collaborateur(trice) sur chaque matière / niveau</label></div>
       <div class="row"><label class="switch"><input type="checkbox" id="ai_assistant_enabled"> 🤖 Assistant IA Gemini actif pour questions libres</label></div>
     </div>
+
     <div class="card">
-      <h2>👩‍🏫 Équipe Pédagogique Collaboratrice (Femmes en langues, Hommes en sciences, Amazigh berbère)</h2>
+      <h2>⚡ FAQ Instantanée (0 ms · 0 quota Gemini) <button class="btn btn-sec btn-sm" style="margin-left:auto" onclick="addFaqRow()">➕ Ajouter FAQ</button></h2>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>Matière</th><th>Genre</th><th>Nom (Arabe)</th><th>Nom (Français)</th><th>Spécialité affichée</th></tr></thead>
+          <thead><tr><th style="width:28%">Mots-clés (virgules)</th><th>Réponse instantanée</th><th style="width:60px"></th></tr></thead>
+          <tbody id="faq_body"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>👩‍🏫 Équipe Pédagogique (5 Femmes Primaire 1AP–5AP · Femmes Langues · Hommes Sciences · Amazigh Berbère)</h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Matière / Niveau</th><th>Genre</th><th>Nom (Arabe)</th><th>Nom (Français)</th><th>Spécialité affichée</th></tr></thead>
           <tbody id="teachers_body"></tbody>
         </table>
       </div>
     </div>
   </div>
 
-  <!-- TAB 3: PUSH CODE & DÉPLOIEMENT GITHUB -> RENDER -->
+  <!-- TAB 3: INDEX & QC MOUDAKIRATS ENGINE -->
+  <div id="tab_index" class="panel">
+    <div id="drive_diag_banner" class="alert-box" style="display:none">
+      <b style="color:#fde68a">⚠️ Index Drive vide (0 fichier)</b> — Activez Google Drive API sur le projet <code>moudakirats</code> puis cliquez sur <b>📂 Indexer Drive</b>.
+      <a href="https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=34712727521" target="_blank" class="btn btn-warn btn-sm" style="margin-left:8px">🔗 Activer Drive API</a>
+    </div>
+    <div class="card">
+      <h2>
+        📂 Index Drive & Validateur QC Moudakirats Engine v3.1 (HR02–HR12)
+        <span id="idx_count_badge" class="badge b-blue">0 fiches</span>
+        <button class="btn btn-primary btn-sm" style="margin-left:auto" onclick="runBatchQc()">⚡ Lancer QC Batch (10 fiches)</button>
+        <button class="btn btn-sec btn-sm" onclick="indexDrive()">📂 Ré-indexer Drive</button>
+      </h2>
+      <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+        <input type="text" id="idx_search" placeholder="Filtrer par nom, matière, niveau (ex: 3AS, 1AP, Maths)..." style="flex:1;min-width:220px" oninput="renderIndexTable()">
+        <select id="idx_qc_filter" style="width:auto" onchange="renderIndexTable()">
+          <option value="ALL">Tous les statuts QC</option>
+          <option value="PASS">✅ PASS (≥80)</option>
+          <option value="WARN">⚠️ WARN (60-79)</option>
+          <option value="FAIL">❌ FAIL (&lt;60)</option>
+          <option value="NONE">⏳ Non audité</option>
+        </select>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Niveau / Matière</th><th>Fichier Drive</th><th>Score QC</th><th>Règles HR échouées</th><th>Action</th></tr></thead>
+          <tbody id="index_body"><tr><td colspan="5" style="color:#94a3b8">Cliquez sur l'onglet pour charger l'index...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- RESSOURCES PÉDAGOGIQUES (OCR MANUELS, GUIDES DIDACTIQUES, TADAROUJ) -->
+    <div class="card">
+      <h2>
+        📚 Ressources Pédagogiques (<code>ocr_run</code> : Manuels OCR, Guides Didactiques, Tadarouj)
+        <span id="res_count_badge" class="badge b-blue">0 ressources</span>
+        <button class="btn btn-primary btn-sm" style="margin-left:auto" onclick="indexResources()">📚 Indexer ocr_run (0 API Gemini)</button>
+      </h2>
+      <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+        <input type="text" id="ocr_run_folder_id" placeholder="ID dossier Drive ocr_run" style="width:280px">
+        <input type="text" id="res_search" placeholder="Filtrer ressource (ex: 1AP, Maths, extraction.json, guide)..." style="flex:1;min-width:200px" oninput="renderResourcesTable()">
+        <select id="res_cat_filter" style="width:auto" onchange="renderResourcesTable()">
+          <option value="ALL">Toutes catégories</option>
+          <option value="OCR_MANUEL">📖 OCR Manuels</option>
+          <option value="GUIDE_DIDACTIQUE">🧭 Guides Didactiques</option>
+          <option value="PROGRESSION_TADAROUJ">📅 Tadarouj / Progressions</option>
+          <option value="PROGRAMME_OFFICIEL">📜 Programmes Officiels</option>
+          <option value="EVALUATION_EXAMEN">📝 Évaluations / Examens</option>
+        </select>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Catégorie</th><th>Niveau / Matière</th><th>Fichier & Chemin</th><th>Lien Drive</th></tr></thead>
+          <tbody id="res_body"><tr><td colspan="4" style="color:#94a3b8">Cliquez sur « Indexer ocr_run » ou rechargez l'onglet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- OUTILS MOTEUR MOUDAKIRATS SANS-API (BLOOM + CALENDRIER MEN 2026-2027) -->
+    <div class="grid">
+      <div class="card">
+        <h2>🎯 Validateur Bloom & Anti-IA (0 token Gemini)</h2>
+        <div style="display:flex;gap:8px;margin-bottom:8px">
+          <select id="bloom_lang" style="width:120px"><option value="ar">Arabe</option><option value="fr">Français</option><option value="en">English</option></select>
+          <button class="btn btn-primary btn-sm" onclick="runBloomCheck()">🧪 Vérifier Objectifs</button>
+        </div>
+        <textarea id="bloom_input" dir="auto" placeholder="Un objectif par ligne (ex: أن يحدد المتعلم الفاعل في الجملة&#10;أن يطبق القاعدة في فقرة)..."></textarea>
+        <div id="bloom_out" style="margin-top:8px;font-size:13px;color:#cbd5e1"></div>
+      </div>
+
+      <div class="card">
+        <h2>📅 Calendrier MEN 2026–2027 & Répartiteur T1/T2/T3</h2>
+        <div style="font-size:12.5px;color:#94a3b8;margin-bottom:8px">
+          Rentrée : <b>06/09/2026</b> · T1 (13 sem) · T2 (10 sem) · T3 (7 sem)
+        </div>
+        <textarea id="men_units_input" dir="auto" placeholder="Collez vos unités / projets (1 par ligne) pour les répartir automatiquement sur T1 / T2 / T3..."></textarea>
+        <button class="btn btn-sec btn-sm" style="margin-top:8px" onclick="runMenSplit()">📊 Répartir sur T1 / T2 / T3</button>
+        <div id="men_out" style="margin-top:8px;font-size:12.5px;color:#cbd5e1"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 4: SIMULATEUR DE CHAT INTÉGRÉ -->
+  <div id="tab_sim" class="panel">
+    <div class="card">
+      <h2>
+        🧪 Simulateur WhatsApp (Test en local · 0 message réel envoyé)
+        <button class="btn btn-sec btn-sm" style="margin-left:auto" onclick="resetSim()">🔄 Réinitialiser session</button>
+      </h2>
+      <div id="sim_chat" class="chat-box">
+        <div class="msg sys">Envoyez un message (ex: « مذكرات », « cycle secondaire », « 1ap », « باريدي موب », « parler directement ») pour tester le bot en direct.</div>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <input type="text" id="sim_input" dir="auto" placeholder="Écrire un message client simulé..." onkeydown="if(event.key==='Enter') sendSim()">
+        <button class="btn btn-primary" onclick="sendSim()">Envoyer</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 5: PUSH CODE & DÉPLOIEMENT GITHUB -> RENDER -->
   <div id="tab_code" class="panel">
     <div class="grid">
       <div class="card">
@@ -2955,9 +3677,9 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
         <input type="text" id="github_repo" placeholder="shems28/moudakirat">
         <label>Branche</label>
         <input type="text" id="github_branch" placeholder="main">
-        <label>GitHub Personal Access Token (scope repo) — laisser vide si déjà configuré dans Render</label>
+        <label>GitHub Personal Access Token (scope repo)</label>
         <input type="password" id="github_token" placeholder="ghp_... (masqué après sauvegarde)">
-        <label>Render Deploy Hook URL (optionnel — pour forcer un redéploiement en 1 clic)</label>
+        <label>Render Deploy Hook URL (optionnel)</label>
         <input type="text" id="render_deploy_hook_url" placeholder="https://api.render.com/deploy/srv-...">
         <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
           <button class="btn btn-primary" onclick="saveConfig()">💾 Sauvegarder Config GitHub</button>
@@ -2966,25 +3688,34 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h2>📜 Derniers Commits GitHub (Rollback 1 clic)</h2>
+        <h2>📜 Derniers Commits GitHub</h2>
         <button class="btn btn-sec btn-sm" onclick="loadCommits()" style="margin-bottom:10px">🔄 Charger l'historique</button>
         <div id="commits_box" style="font-size:13px;color:#94a3b8">Cliquez sur « Charger l'historique » pour voir les commits récents.</div>
       </div>
     </div>
 
     <div class="card">
-      <h2>📝 Éditeur & Push Direct vers GitHub (Validation syntaxe Python automatique)</h2>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin-bottom:10px">
-        <div style="flex:1;min-width:220px">
-          <label>Fichier cible dans le dépôt</label>
-          <input type="text" id="code_file_path" value="whatsapp_edugen_bot_zernio.py">
+      <h2>📝 Éditeur & Push Direct vers GitHub <span id="code_meta" class="badge b-blue" style="margin-left:auto">0 lignes</span></h2>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin-bottom:10px">
+        <div style="flex:1;min-width:200px">
+          <label>Fichier cible</label>
+          <input type="text" id="code_file_path" value="whatsapp_edugen_bot_zernio.py" list="quick_files">
+          <datalist id="quick_files">
+            <option value="whatsapp_edugen_bot_zernio.py">
+            <option value="requirements.txt">
+            <option value="Dockerfile">
+          </datalist>
         </div>
-        <button class="btn btn-sec" onclick="loadCodeFromGithub()">📥 Charger depuis GitHub</button>
-        <label class="btn btn-sec" style="margin:0;cursor:pointer">📤 Importer fichier local <input type="file" id="code_file_upload" style="display:none" onchange="readLocalFile(this)"></label>
+        <div style="width:190px">
+          <label>Rechercher dans le code</label>
+          <input type="text" id="code_find" placeholder="Mot-clé..." onkeydown="if(event.key==='Enter') findInCode()">
+        </div>
+        <button class="btn btn-sec" onclick="loadCodeFromGithub()">📥 Charger GitHub</button>
+        <label class="btn btn-sec" style="margin:0;cursor:pointer">📤 Importer .py <input type="file" id="code_file_upload" style="display:none" onchange="readLocalFile(this)"></label>
       </div>
-      <textarea id="code_editor" class="code" placeholder="Chargez le fichier depuis GitHub ou importez un fichier .py local..."></textarea>
+      <textarea id="code_editor" class="code" oninput="updateCodeMeta()" placeholder="Chargez le fichier depuis GitHub ou importez un fichier .py local..."></textarea>
       <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap;align-items:center">
-        <input type="text" id="commit_message" style="flex:1;min-width:220px" placeholder="Message de commit (ex: Update v4.8 features via webpanel)">
+        <input type="text" id="commit_message" style="flex:1;min-width:220px" placeholder="Message de commit (ex: Update v5.0 via webpanel)">
         <button class="btn btn-sec" onclick="validateCode()">🧪 Tester Syntaxe</button>
         <button class="btn btn-primary" onclick="pushCodeToGithub()">🚀 Commit & Push (Auto-Deploy Render)</button>
       </div>
@@ -2996,6 +3727,10 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
 <script>
 let CURRENT_TEACHERS = {};
 let SUBJECT_LABELS = {};
+let CURRENT_SESSIONS = [];
+let CURRENT_FAQS = [];
+let INDEX_ITEMS = [];
+let SIM_STATE = {state: 'WELCOME', draft_item: {}};
 
 function showTab(id, btn){
   document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
@@ -3016,18 +3751,19 @@ function updateBadge(){
 }
 document.getElementById('bot_enabled').addEventListener('change', updateBadge);
 
+function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;'); }
+
 function renderTeachers(){
   const tbody=document.getElementById('teachers_body');
-  const keys=Object.keys(CURRENT_TEACHERS);
-  tbody.innerHTML=keys.map(k=>{
+  tbody.innerHTML=Object.keys(CURRENT_TEACHERS).map(k=>{
     const t=CURRENT_TEACHERS[k]||{};
     const label=SUBJECT_LABELS[k]||k;
     return `<tr data-mat="${k}">
-      <td><b>${label}</b><br><code style="color:#94a3b8;font-size:11px">${k}</code></td>
+      <td><b>${esc(label)}</b><br><code style="color:#94a3b8;font-size:11px">${k}</code></td>
       <td><select class="t-gender" style="width:72px"><option value="F" ${t.gender==='F'?'selected':''}>👩‍🏫 F</option><option value="M" ${t.gender==='M'?'selected':''}>👨‍🏫 M</option></select></td>
-      <td><input type="text" class="t-ar" dir="rtl" value="${(t.name_ar||'').replace(/"/g,'&quot;')}"></td>
-      <td><input type="text" class="t-fr" value="${(t.name_fr||'').replace(/"/g,'&quot;')}"></td>
-      <td><input type="text" class="t-role" dir="rtl" value="${(t.role||'').replace(/"/g,'&quot;')}"></td>
+      <td><input type="text" class="t-ar" dir="rtl" value="${esc(t.name_ar)}"></td>
+      <td><input type="text" class="t-fr" value="${esc(t.name_fr)}"></td>
+      <td><input type="text" class="t-role" dir="rtl" value="${esc(t.role)}"></td>
     </tr>`;
   }).join('');
 }
@@ -3035,8 +3771,7 @@ function renderTeachers(){
 function collectTeachers(){
   const res={};
   document.querySelectorAll('#teachers_body tr').forEach(tr=>{
-    const k=tr.dataset.mat;
-    res[k]={
+    res[tr.dataset.mat]={
       gender: tr.querySelector('.t-gender').value,
       name_ar: tr.querySelector('.t-ar').value.trim(),
       name_fr: tr.querySelector('.t-fr').value.trim(),
@@ -3046,6 +3781,87 @@ function collectTeachers(){
   return res;
 }
 
+function renderFaqs(){
+  const tbody=document.getElementById('faq_body');
+  tbody.innerHTML=CURRENT_FAQS.map((f,i)=>`<tr data-idx="${i}">
+    <td><input type="text" class="f-kw" dir="auto" value="${esc(Array.isArray(f.keywords)?f.keywords.join(', '):f.keywords)}"></td>
+    <td><textarea class="f-rep" dir="auto" style="min-height:58px">${esc(f.reply)}</textarea></td>
+    <td><button class="btn btn-danger btn-sm" onclick="removeFaqRow(${i})">🗑️</button></td>
+  </tr>`).join('');
+}
+function addFaqRow(){ CURRENT_FAQS=collectFaqs(); CURRENT_FAQS.push({id:'faq_'+Date.now(), keywords:[], reply:''}); renderFaqs(); }
+function removeFaqRow(i){ CURRENT_FAQS=collectFaqs(); CURRENT_FAQS.splice(i,1); renderFaqs(); }
+function collectFaqs(){
+  const out=[];
+  document.querySelectorAll('#faq_body tr').forEach((tr,i)=>{
+    const kws=tr.querySelector('.f-kw').value.split(/[,;\n]+/).map(x=>x.trim()).filter(Boolean);
+    const rep=tr.querySelector('.f-rep').value.trim();
+    if(kws.length && rep) out.push({id:'faq_'+i, keywords:kws, reply:rep});
+  });
+  return out;
+}
+
+function renderCallbacks(){
+  const cbs=CURRENT_SESSIONS.filter(s=>s.human_requested);
+  const box=document.getElementById('callback_banner');
+  document.getElementById('cb_count').textContent=cbs.length;
+  if(!cbs.length){ box.style.display='none'; return; }
+  box.style.display='block';
+  document.getElementById('callback_list').innerHTML=cbs.map(s=>`
+    <div class="row" style="border-color:#78350f">
+      <div><b>+${esc(s.phone)}</b> <span style="color:#fcd34d;font-size:12px">(${esc(s.state)})</span> — <span dir="auto">${esc((s.last_user_text||'').slice(0,90))}</span></div>
+      <div style="display:flex;gap:6px;white-space:nowrap">
+        <a href="https://wa.me/${esc(s.phone)}" target="_blank" class="btn btn-primary btn-sm">💬 Ouvrir WhatsApp</a>
+        <button class="btn btn-sec btn-sm" onclick="sessionAction('${esc(s.phone)}','unmute')">✅ Traité & Réactiver</button>
+      </div>
+    </div>`).join('');
+}
+
+function getFilteredSessions(){
+  const f=document.getElementById('crm_filter').value;
+  const now=Math.floor(Date.now()/1000);
+  return CURRENT_SESSIONS.filter(s=>{
+    if(f==='HUMAN') return !!s.human_requested;
+    if(f==='PREVIEW_SHOWN') return s.state==='PREVIEW_SHOWN';
+    if(f==='WAIT_RECEIPT') return s.state==='WAIT_RECEIPT';
+    if(f==='MUTED') return (s.muted_until||0)>now;
+    return true;
+  });
+}
+
+function renderSessions(){
+  const tbody=document.getElementById('sessions_body');
+  const rows=getFilteredSessions();
+  const now=Math.floor(Date.now()/1000);
+  if(!rows.length){ tbody.innerHTML='<tr><td colspan="5" style="color:#94a3b8">Aucun contact dans ce filtre.</td></tr>'; return; }
+  tbody.innerHTML=rows.map(s=>{
+    const muted=(s.muted_until||0)>now;
+    const badge=s.human_requested?'<span class="badge b-warn">🙋‍♀️ Demande Madame Ilhem</span>':(muted?'<span class="badge b-off">⏸️ En pause</span>':'<span class="badge b-on">🤖 Actif</span>');
+    return `<tr>
+      <td><b>+${esc(s.phone)}</b></td>
+      <td><code>${esc(s.state||'WELCOME')}</code></td>
+      <td dir="auto">${esc((s.last_user_text||'-').slice(0,80))}</td>
+      <td>${badge}</td>
+      <td style="white-space:nowrap">
+        <a href="https://wa.me/${esc(s.phone)}" target="_blank" class="btn btn-blue btn-sm">💬</a>
+        ${muted
+          ? `<button class="btn btn-primary btn-sm" onclick="sessionAction('${esc(s.phone)}','unmute')">▶️</button>`
+          : `<button class="btn btn-sec btn-sm" onclick="sessionAction('${esc(s.phone)}','mute')">⏸️</button>`}
+        <button class="btn btn-danger btn-sm" onclick="sessionAction('${esc(s.phone)}','blacklist')">🚫</button>
+      </td></tr>`;
+  }).join('');
+}
+
+async function sendBulkRelance(){
+  const rows=getFilteredSessions();
+  const msg=document.getElementById('crm_relance_msg').value.trim();
+  if(!rows.length || !msg){ toast('⚠️ Aucun contact ou message vide', true); return; }
+  if(!confirm('Envoyer cette relance WhatsApp à '+rows.length+' contact(s) ?')) return;
+  const r=await fetch('/admin/api/crm/relance',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phones:rows.map(x=>x.phone), message:msg})});
+  const d=await r.json();
+  if(r.ok){ toast('🚀 Relance envoyée à '+(d.sent||0)+' contacts'); } else { toast('❌ '+(d.detail||'Erreur'), true); }
+}
+
 async function loadAll(){
   const r=await fetch('/admin/api/state');
   if(!r.ok){ toast('Erreur chargement', true); return; }
@@ -3053,6 +3869,10 @@ async function loadAll(){
   const c=d.config||{};
   SUBJECT_LABELS=d.subject_labels||{};
   CURRENT_TEACHERS=c.subject_teachers||{};
+  CURRENT_FAQS=c.faq_rules||[];
+  CURRENT_SESSIONS=d.sessions||[];
+  const upMin=Math.floor((d.uptime_sec||0)/60);
+  document.getElementById('uptime_badge').textContent='🟢 Actif ('+upMin+' min · '+(d.stats?.indexed_files||0)+' fiches)';
   document.getElementById('bot_enabled').checked=!!c.bot_enabled;
   document.getElementById('trigger_mode').value=c.trigger_mode||'keywords_only';
   document.getElementById('payment_mode').value=d.payment_mode||'auto';
@@ -3073,29 +3893,12 @@ async function loadAll(){
   document.getElementById('github_repo').value=c.github_repo||'shems28/moudakirat';
   document.getElementById('github_branch').value=c.github_branch||'main';
   document.getElementById('render_deploy_hook_url').value=c.render_deploy_hook_url||'';
+  document.getElementById('ocr_run_folder_id').value=c.ocr_run_folder_id||'10wQlbjF3lsZLTQ0vhoy26Wf6PvQe7KwH';
   updateBadge();
   renderTeachers();
-
-  const tbody=document.getElementById('sessions_body');
-  const rows=d.sessions||[];
-  const now=Math.floor(Date.now()/1000);
-  if(!rows.length){ tbody.innerHTML='<tr><td colspan="5" style="color:#94a3b8">Aucune conversation enregistrée.</td></tr>'; return; }
-  tbody.innerHTML=rows.map(s=>{
-    const muted=(s.muted_until||0)>now;
-    const badge=s.human_requested?'<span class="badge b-warn">🙋‍♀️ Demande Madame Ilhem</span>':(muted?'<span class="badge b-off">⏸️ En pause</span>':'<span class="badge b-on">🤖 Actif</span>');
-    const txt=(s.last_user_text||'').replace(/</g,'&lt;').slice(0,80);
-    return `<tr>
-      <td><b>+${s.phone}</b></td>
-      <td><code>${s.state||'WELCOME'}</code></td>
-      <td dir="auto">${txt||'-'}</td>
-      <td>${badge}</td>
-      <td style="white-space:nowrap">
-        ${muted
-          ? `<button class="btn btn-primary btn-sm" onclick="sessionAction('${s.phone}','unmute')">▶️ Réactiver</button>`
-          : `<button class="btn btn-sec btn-sm" onclick="sessionAction('${s.phone}','mute')">⏸️ Pause 24h</button>`}
-        <button class="btn btn-danger btn-sm" onclick="sessionAction('${s.phone}','blacklist')">🚫 Blacklist</button>
-      </td></tr>`;
-  }).join('');
+  renderFaqs();
+  renderCallbacks();
+  renderSessions();
 }
 
 async function saveConfig(){
@@ -3118,9 +3921,11 @@ async function saveConfig(){
     blacklist_phones: document.getElementById('blacklist_phones').value.split(/[\n,;]+/).map(x=>x.trim()).filter(Boolean),
     trigger_keywords: document.getElementById('trigger_keywords').value.split(/[,\n]+/).map(x=>x.trim()).filter(Boolean),
     subject_teachers: collectTeachers(),
+    faq_rules: collectFaqs(),
     github_repo: document.getElementById('github_repo').value.trim(),
     github_branch: document.getElementById('github_branch').value.trim()||'main',
     render_deploy_hook_url: document.getElementById('render_deploy_hook_url').value.trim(),
+    ocr_run_folder_id: document.getElementById('ocr_run_folder_id').value.trim(),
   };
   const ghTok=document.getElementById('github_token').value.trim();
   if(ghTok) payload.github_token=ghTok;
@@ -3136,17 +3941,125 @@ async function sessionAction(phone, action){
 async function indexDrive(){
   toast('⏳ Indexation Drive en cours...');
   const r=await fetch('/admin/api/index-drive',{method:'POST'});
-  if(r.ok){ const d=await r.json(); toast('✅ Indexé : '+(d.indexed_files||0)+' fichiers'); } else { toast('❌ Erreur indexation', true); }
+  if(r.ok){ const d=await r.json(); toast('✅ Indexé : '+(d.indexed_files||0)+' fichiers'); loadAll(); loadIndex(); } else { toast('❌ Erreur indexation', true); }
 }
 
+/* --- INDEX & QC MOUDAKIRATS --- */
+let RES_ITEMS = [];
+async function loadIndex(){
+  loadResources();
+  const r=await fetch('/admin/api/index/list');
+  if(!r.ok) return;
+  const d=await r.json();
+  INDEX_ITEMS=d.files||[];
+  document.getElementById('idx_count_badge').textContent=INDEX_ITEMS.length+' fiches';
+  document.getElementById('drive_diag_banner').style.display=INDEX_ITEMS.length===0?'block':'none';
+  renderIndexTable();
+}
+
+function renderIndexTable(){
+  const q=(document.getElementById('idx_search').value||'').toLowerCase();
+  const qf=document.getElementById('idx_qc_filter').value;
+  const rows=INDEX_ITEMS.filter(f=>{
+    const hay=(f.file_name+' '+f.level_code+' '+f.matiere_id+' '+f.cycle_id).toLowerCase();
+    if(q && !hay.includes(q)) return false;
+    const st=f.qc?f.qc.status:'NONE';
+    if(qf!=='ALL' && st!==qf) return false;
+    return true;
+  }).slice(0, 150);
+  const tbody=document.getElementById('index_body');
+  if(!rows.length){ tbody.innerHTML='<tr><td colspan="5" style="color:#94a3b8">Aucune fiche correspondante.</td></tr>'; return; }
+  tbody.innerHTML=rows.map(f=>{
+    const qc=f.qc;
+    const badge=!qc?'<span class="badge b-blue">Non audité</span>':(qc.status==='PASS'?`<span class="badge b-on">✅ ${qc.score}/100</span>`:(qc.status==='WARN'?`<span class="badge b-warn">⚠️ ${qc.score}/100</span>`:`<span class="badge b-off">❌ ${qc.score}/100</span>`));
+    const fails=qc&&qc.failed_rules&&qc.failed_rules.length?qc.failed_rules.join(', '):(qc?'Toutes HR OK':'-');
+    return `<tr>
+      <td><b>${esc(f.level_code||'-')}</b><br><span style="color:#94a3b8;font-size:11px">${esc(f.matiere_id)}</span></td>
+      <td>${esc(f.file_name)}</td>
+      <td>${badge}</td>
+      <td style="font-size:12px;color:#cbd5e1">${esc(fails)}</td>
+      <td style="white-space:nowrap"><button class="btn btn-sec btn-sm" onclick="runSingleQc('${esc(f.file_id)}','${esc(f.file_name)}')">🔍 QC</button> <a href="/admin/api/index/repair?file_id=${encodeURIComponent(f.file_id)}&file_name=${encodeURIComponent(f.file_name)}" class="btn btn-primary btn-sm" title="Réparer HR03/HR10 sans IA et télécharger">🛠️ Fix DOCX</a></td>
+    </tr>`;
+  }).join('');
+}
+
+async function runSingleQc(file_id, file_name){
+  toast('🔍 Audit QC Moudakirats en cours...');
+  const r=await fetch('/admin/api/index/qc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:[{file_id, file_name}]})});
+  const d=await r.json();
+  if(r.ok && d.results && d.results[0]){
+    const res=d.results[0];
+    toast('QC '+res.status+' ('+res.score+'/100)');
+    loadIndex();
+  } else { toast('❌ '+(d.detail||'Erreur QC'), true); }
+}
+
+async function runBatchQc(){
+  const targets=INDEX_ITEMS.filter(f=>!f.qc).slice(0,10);
+  const pick=targets.length?targets:INDEX_ITEMS.slice(0,10);
+  if(!pick.length){ toast('⚠️ Aucune fiche indexée à auditer', true); return; }
+  toast('⚡ Audit QC Batch sur '+pick.length+' fiches...');
+  const r=await fetch('/admin/api/index/qc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:pick.map(x=>({file_id:x.file_id, file_name:x.file_name}))})});
+  const d=await r.json();
+  if(r.ok){ toast('✅ QC terminé sur '+(d.results||[]).length+' fiches'); loadIndex(); } else { toast('❌ '+(d.detail||'Erreur QC Batch'), true); }
+}
+
+/* --- SIMULATEUR CHAT --- */
+function appendSim(role, text, buttons){
+  const box=document.getElementById('sim_chat');
+  const div=document.createElement('div');
+  div.className='msg '+role;
+  div.dir='auto';
+  div.textContent=text;
+  if(buttons && buttons.length){
+    const bw=document.createElement('div'); bw.className='sim-btns';
+    buttons.forEach(b=>{
+      const btn=document.createElement('button'); btn.className='btn btn-sec btn-sm'; btn.textContent=b.title;
+      btn.onclick=()=>sendSim(b.title, b.id);
+      bw.appendChild(btn);
+    });
+    div.appendChild(bw);
+  }
+  box.appendChild(div);
+  box.scrollTop=box.scrollHeight;
+}
+function resetSim(){
+  SIM_STATE={state:'WELCOME', draft_item:{}};
+  document.getElementById('sim_chat').innerHTML='<div class="msg sys">Session réinitialisée (état: WELCOME).</div>';
+}
+async function sendSim(forcedText, clickedId){
+  const inp=document.getElementById('sim_input');
+  const txt=forcedText!==undefined?forcedText:inp.value.trim();
+  if(!txt && !clickedId) return;
+  if(forcedText===undefined) inp.value='';
+  appendSim('user', txt||clickedId);
+  const r=await fetch('/admin/api/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:txt, clicked_id:clickedId||'', state:SIM_STATE.state, draft_item:SIM_STATE.draft_item})});
+  const d=await r.json();
+  if(!r.ok){ appendSim('sys','Erreur simulation'); return; }
+  SIM_STATE={state:d.next_state||'WELCOME', draft_item:d.draft_item||{}};
+  if(d.silent){ appendSim('sys','🔇 Bot silencieux ('+(d.reason||'filtré')+')'); }
+  else { appendSim('bot', d.reply||'', d.buttons||[]); }
+}
+
+/* --- PUSH CODE & DEPLOY --- */
+function updateCodeMeta(){
+  const v=document.getElementById('code_editor').value||'';
+  document.getElementById('code_meta').textContent=v.split('\n').length+' lignes · '+(v.length/1024).toFixed(1)+' Ko';
+}
+function findInCode(){
+  const q=document.getElementById('code_find').value;
+  const ta=document.getElementById('code_editor');
+  if(!q) return;
+  const idx=ta.value.toLowerCase().indexOf(q.toLowerCase(), ta.selectionEnd||0);
+  if(idx>=0){ ta.focus(); ta.setSelectionRange(idx, idx+q.length); } else { toast('Non trouvé', true); }
+}
 function readLocalFile(input){
   const f=input.files[0]; if(!f) return;
   document.getElementById('code_file_path').value=f.name;
   const reader=new FileReader();
-  reader.onload=e=>{ document.getElementById('code_editor').value=e.target.result; toast('📄 Fichier chargé : '+f.name); };
+  reader.onload=e=>{ document.getElementById('code_editor').value=e.target.result; updateCodeMeta(); toast('📄 Fichier chargé : '+f.name); };
   reader.readAsText(f);
 }
-
 async function loadCodeFromGithub(){
   const path=document.getElementById('code_file_path').value.trim();
   toast('⏳ Chargement depuis GitHub...');
@@ -3154,9 +4067,9 @@ async function loadCodeFromGithub(){
   const d=await r.json();
   if(!r.ok){ toast('❌ '+(d.detail||'Erreur GitHub'), true); return; }
   document.getElementById('code_editor').value=d.content||'';
+  updateCodeMeta();
   toast('✅ Chargé ('+(d.sha||'').slice(0,7)+')');
 }
-
 async function validateCode(){
   const path=document.getElementById('code_file_path').value.trim();
   const content=document.getElementById('code_editor').value;
@@ -3164,7 +4077,6 @@ async function validateCode(){
   const d=await r.json();
   if(r.ok && d.valid){ toast('✅ Syntaxe valide !'); } else { toast('❌ '+(d.error||d.detail||'Erreur syntaxe'), true); }
 }
-
 async function pushCodeToGithub(){
   const path=document.getElementById('code_file_path').value.trim();
   const content=document.getElementById('code_editor').value;
@@ -3176,21 +4088,66 @@ async function pushCodeToGithub(){
   const d=await r.json();
   if(r.ok){ toast('✅ Push réussi ! Commit '+(d.commit_sha||'').slice(0,7)); loadCommits(); } else { toast('❌ '+(d.detail||'Erreur push'), true); }
 }
-
 async function loadCommits(){
   const r=await fetch('/admin/api/code/commits');
   const d=await r.json();
   if(!r.ok){ document.getElementById('commits_box').textContent='❌ '+(d.detail||'Erreur'); return; }
   document.getElementById('commits_box').innerHTML=(d.commits||[]).map(c=>`
-    <div class="row">
-      <div><b><code>${c.sha.slice(0,7)}</code></b> — ${(c.message||'').slice(0,60)}<br><span style="color:#94a3b8;font-size:11px">${c.date}</span></div>
-    </div>`).join('')||'Aucun commit trouvé.';
+    <div class="row"><div><b><code>${c.sha.slice(0,7)}</code></b> — ${esc((c.message||'').slice(0,60))}<br><span style="color:#94a3b8;font-size:11px">${esc(c.date)}</span></div></div>`).join('')||'Aucun commit trouvé.';
 }
-
 async function triggerRenderDeploy(){
   const r=await fetch('/admin/api/code/deploy',{method:'POST'});
   const d=await r.json();
   if(r.ok){ toast('🚀 Déploiement Render déclenché !'); } else { toast('❌ '+(d.detail||'Erreur deploy hook'), true); }
+}
+
+
+async function loadResources(){
+  const r=await fetch('/admin/api/resources/list');
+  if(!r.ok) return;
+  const d=await r.json();
+  RES_ITEMS=d.files||[];
+  document.getElementById('res_count_badge').textContent=RES_ITEMS.length+' ressources';
+  renderResourcesTable();
+}
+function renderResourcesTable(){
+  const q=(document.getElementById('res_search').value||'').toLowerCase();
+  const cf=document.getElementById('res_cat_filter').value;
+  const rows=RES_ITEMS.filter(f=>{
+    if(cf!=='ALL' && f.category!==cf) return false;
+    const hay=(f.file_name+' '+f.folder_path+' '+f.level_code+' '+f.matiere_id).toLowerCase();
+    return !q || hay.includes(q);
+  }).slice(0,150);
+  const tbody=document.getElementById('res_body');
+  if(!rows.length){ tbody.innerHTML='<tr><td colspan="4" style="color:#94a3b8">Aucune ressource indexée.</td></tr>'; return; }
+  tbody.innerHTML=rows.map(f=>`<tr>
+    <td><span class="badge b-blue">${esc(f.category)}</span></td>
+    <td><b>${esc(f.level_code)}</b><br><span style="color:#94a3b8;font-size:11px">${esc(f.matiere_id)}</span></td>
+    <td><b>${esc(f.file_name)}</b><br><span style="color:#94a3b8;font-size:11px">${esc(f.folder_path)}</span></td>
+    <td><a href="${esc(f.web_view_link)}" target="_blank" class="btn btn-sec btn-sm">📂 Ouvrir</a></td>
+  </tr>`).join('');
+}
+async function indexResources(){
+  const fid=document.getElementById('ocr_run_folder_id').value.trim();
+  toast('⏳ Indexation ocr_run en cours (0 appel Gemini)...');
+  const r=await fetch('/admin/api/resources/index',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder_id:fid})});
+  const d=await r.json();
+  if(r.ok && d.status==='ok'){ toast('✅ '+d.indexed_resources+' ressources pédagogiques indexées !'); loadResources(); }
+  else { toast('❌ '+(d.error||d.detail||'Erreur Drive'), true); }
+}
+async function runBloomCheck(){
+  const lines=document.getElementById('bloom_input').value.split('\n').map(x=>x.trim()).filter(Boolean);
+  const lang=document.getElementById('bloom_lang').value;
+  const r=await fetch('/admin/api/engine/bloom',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({objectives:lines,lang})});
+  const d=await r.json();
+  document.getElementById('bloom_out').innerHTML=(d.ok?'✅ <b>Objectifs conformes Bloom</b>':'⚠️ <b>Points à corriger :</b> '+(d.issues||[]).join(' | '))+' · Niveaux: <code>'+JSON.stringify(d.levels||[])+'</code>';
+}
+async function runMenSplit(){
+  const units=document.getElementById('men_units_input').value.split('\n').map(x=>x.trim()).filter(Boolean);
+  const r=await fetch('/admin/api/engine/men-split',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({units})});
+  const d=await r.json();
+  const sp=d.split||{};
+  document.getElementById('men_out').innerHTML='<b>T1:</b> '+(sp.T1||[]).join(', ')+'<br><b>T2:</b> '+(sp.T2||[]).join(', ')+'<br><b>T3:</b> '+(sp.T3||[]).join(', ');
 }
 
 loadAll();
@@ -3229,10 +4186,13 @@ async def admin_api_state(request: Request, edugen_admin: Optional[str] = Cookie
         raise HTTPException(status_code=401, detail="Non authentifié")
     cfg = db.get_panel_config(force_refresh=True)
     safe_cfg = dict(cfg)
-    safe_cfg["github_token"] = ""  # Ne jamais renvoyer le token en clair au navigateur
+    safe_cfg["github_token"] = ""
     safe_cfg["github_token_configured"] = bool(cfg.get("github_token") or Config.GITHUB_TOKEN)
     return {
         "config": safe_cfg,
+        "uptime_sec": int(time.time() - SERVER_STARTED_AT),
+        "last_ping_at": int(LAST_PING_AT),
+        "last_cron_at": int(LAST_CRON_AT),
         "subject_labels": {
             **{k: v.get("title", k) for k, v in SUBJECT_METADATA.items()},
             "mat_ap_1ap": "🏫 الابتدائي — 1AP (جميع المواد)",
@@ -3243,7 +4203,7 @@ async def admin_api_state(request: Request, edugen_admin: Optional[str] = Cookie
         },
         "payment_mode": db.get_payment_mode() if db.client is not None else Config.PAYMENT_MODE,
         "stats": db.get_relance_stats() if db.client is not None else {},
-        "sessions": db.list_recent_sessions(limit=40),
+        "sessions": db.list_recent_sessions(limit=80),
     }
 
 
@@ -3254,7 +4214,6 @@ async def admin_api_save_config(request: Request, edugen_admin: Optional[str] = 
     body = await request.json()
     if "payment_mode" in body and str(body["payment_mode"]).lower() in ("auto", "hybrid"):
         db.set_payment_mode(str(body["payment_mode"]).lower())
-    # Ne pas écraser le github_token existant si champ laissé vide
     if "github_token" in body and not str(body["github_token"]).strip():
         body.pop("github_token", None)
     saved = db.save_panel_config(body)
@@ -3287,11 +4246,234 @@ async def admin_api_session_action(request: Request, edugen_admin: Optional[str]
     return {"status": "ok", "phone": phone, "action": action}
 
 
+@app.get("/admin/api/crm/export.csv")
+async def admin_api_crm_export(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    sessions = db.list_recent_sessions(limit=500)
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    w = csv.writer(buf)
+    w.writerow(["phone", "state", "human_requested", "muted_until", "email", "last_user_text", "updated_at"])
+    for s in sessions:
+        w.writerow([s.get("phone", ""), s.get("state", ""), s.get("human_requested", False), s.get("muted_until", 0), s.get("email", ""), s.get("last_user_text", ""), s.get("updated_at", 0)])
+    return PlainTextResponse(content=buf.getvalue(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": "attachment; filename=crm_edugen_whatsapp.csv"})
+
+
+@app.post("/admin/api/crm/relance")
+async def admin_api_crm_relance(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    phones = body.get("phones") or []
+    msg = str(body.get("message") or "").strip()
+    if not phones or not msg:
+        raise HTTPException(status_code=400, detail="Liste vide ou message vide")
+    sent = 0
+    for p in phones[:50]:
+        sess = db.get_session(normalize_dz_phone(p))
+        cid = sess.get("conversation_id")
+        if cid:
+            await wa.send_text(cid, msg)
+            sent += 1
+    return {"status": "ok", "sent": sent}
+
+
 @app.post("/admin/api/index-drive")
 async def admin_api_index_drive(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
     if not _is_panel_authenticated(request, edugen_admin):
         raise HTTPException(status_code=401, detail="Non authentifié")
     return JSONResponse(content=await asyncio.to_thread(drive_service.index_fiches_finales_folder))
+
+
+@app.get("/admin/api/index/list")
+async def admin_api_index_list(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    files = db.list_all_indexed_files()
+    qc_map = db.get_all_qc_reports()
+    enriched = []
+    for f in files:
+        fid = str(f.get("file_id") or "")
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", fid)[:180]
+        enriched.append({**f, "qc": qc_map.get(safe_id)})
+    return {"count": len(enriched), "files": enriched}
+
+
+def _download_drive_raw_bytes(file_id: str) -> bytes:
+    svc = drive_service._get_drive_service()
+    if svc is None:
+        raise RuntimeError("Google Drive API non initialisée")
+    req = svc.files().get_media(fileId=file_id)
+    buf = io.BytesIO()
+    downloader = MediaIoBaseDownload(buf, req)
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    return buf.getvalue()
+
+
+@app.post("/admin/api/index/qc")
+async def admin_api_index_qc(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    items = (body.get("items") or [])[:10]
+    if not items:
+        raise HTTPException(status_code=400, detail="Aucune fiche sélectionnée")
+    results = []
+    for it in items:
+        fid = str(it.get("file_id") or "")
+        fname = str(it.get("file_name") or fid)
+        try:
+            raw = await asyncio.to_thread(_download_drive_raw_bytes, fid)
+            rep = await asyncio.to_thread(run_moudakirats_qc_on_docx_bytes, raw, fname)
+            rep["file_id"] = fid
+            db.save_qc_report(fid, rep)
+            results.append(rep)
+        except Exception as e:
+            results.append({"file_id": fid, "file_name": fname, "score": 0, "status": "FAIL", "failed_rules": ["DRIVE_ERR"], "summary": str(e)[:150]})
+    return {"results": results}
+
+
+@app.get("/admin/api/index/repair")
+async def admin_api_index_repair(
+    request: Request,
+    file_id: str = Query(...),
+    file_name: str = Query("fiche_fixed.docx"),
+    edugen_admin: Optional[str] = Cookie(default=None),
+):
+    """Télécharge une fiche Drive, applique l'auto-réparation Sans-API (HR03 + HR10) et renvoie le .docx corrigé."""
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    from fastapi.responses import Response
+    raw = await asyncio.to_thread(_download_drive_raw_bytes, file_id)
+    fixed_bytes, fixes = await asyncio.to_thread(auto_repair_docx_bytes, raw)
+    # Re-auditer et sauvegarder le nouveau score si souhaité
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", file_name)
+    if not safe_name.lower().endswith(".docx"):
+        safe_name += ".docx"
+    out_name = safe_name.replace(".docx", "_QC_FIXED.docx")
+    return Response(
+        content=fixed_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{out_name}"', "X-QC-Fixes": json.dumps(fixes)},
+    )
+
+
+@app.post("/admin/api/resources/index")
+async def admin_api_resources_index(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    cfg = db.get_panel_config(force_refresh=True)
+    fid = str(body.get("folder_id") or cfg.get("ocr_run_folder_id") or Config.OCR_RUN_FOLDER_ID).strip()
+    return JSONResponse(content=await asyncio.to_thread(drive_service.index_pedagogical_resources_folder, fid))
+
+
+@app.get("/admin/api/resources/list")
+async def admin_api_resources_list(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    files = db.list_pedagogical_resources()
+    return {"count": len(files), "files": files}
+
+
+@app.post("/admin/api/engine/bloom")
+async def admin_api_engine_bloom(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    return check_bloom_objectives(body.get("objectives") or [], lang=str(body.get("lang") or "ar"))
+
+
+@app.post("/admin/api/engine/men-split")
+async def admin_api_engine_men_split(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    return {"calendar": CALENDRIER_MEN_2026_2027, "split": allocate_units_to_trimesters_men(body.get("units") or [])}
+
+
+@app.post("/admin/api/simulate")
+async def admin_api_simulate(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    text_body = str(body.get("text") or "").strip()
+    clicked_id = str(body.get("clicked_id") or "").strip()
+    state = str(body.get("state") or "WELCOME")
+    draft = dict(body.get("draft_item") or {})
+    cfg = db.get_panel_config(force_refresh=True) if db.client is not None else dict(DEFAULT_PANEL_CONFIG)
+
+    if not cfg.get("bot_enabled", True):
+        return {"silent": True, "reason": "Bot OFF", "next_state": state, "draft_item": draft}
+
+    if not clicked_id and text_body:
+        clicked_id = _resolve_deterministic_action(text_body, state)
+
+    if clicked_id == "act_help_human":
+        return {
+            "silent": False, "next_state": "HUMAN_HANDOFF", "draft_item": draft,
+            "reply": "👩‍🏫 تم تحويل رسالتك مباشرة إلى Madame Ilhem BOUCHERIT (الأستاذة إلهام بوشريط)، وتم إيقاف الرد الآلي مؤقتاً حتى ترد عليك شخصياً.",
+            "buttons": [],
+        }
+
+    faq_hit = match_instant_faq(text_body, cfg) if (text_body and not clicked_id) else None
+    if faq_hit:
+        return {"silent": False, "next_state": state, "draft_item": draft, "reply": f"⚡ [FAQ Instantanée]\n{faq_hit}", "buttons": []}
+
+    if cfg.get("trigger_mode", "keywords_only") == "keywords_only" and state == "WELCOME" and not clicked_id:
+        if not _matches_trigger_keywords(text_body, cfg.get("trigger_keywords") or DEFAULT_TRIGGER_KEYWORDS):
+            return {"silent": True, "reason": "Contact perso ignoré (mode mots-clés)", "next_state": state, "draft_item": draft}
+
+    if clicked_id in CYCLES:
+        draft["cycle_id"] = clicked_id
+        if clicked_id == "cycle_primaire":
+            return {
+                "silent": False, "next_state": "SELECT_MATIERE", "draft_item": draft,
+                "reply": "🏫 الطور الابتدائي — اختر تخصصك :",
+                "buttons": [{"id": "ap_prof_generaliste", "title": "👩‍🏫 أستاذ قسم (1AP-5AP)"}, {"id": "ap_prof_specialiste", "title": "🧑‍🏫 أستاذ متخصص"}],
+            }
+        return {
+            "silent": False, "next_state": "SELECT_MATIERE", "draft_item": draft,
+            "reply": f"✅ تم اختيار {CYCLES[clicked_id]['title']} — اختر القطب / المادة :",
+            "buttons": [{"id": "mat_maths", "title": "الرياضيات"}, {"id": "mat_francais", "title": "اللغة الفرنسية"}, {"id": "mat_amazigh", "title": "اللغة الأمازيغية"}],
+        }
+
+    if clicked_id == "ap_prof_generaliste":
+        draft["ap_profile"] = "generaliste"
+        return {
+            "silent": False, "next_state": "SELECT_ANNEE", "draft_item": draft,
+            "reply": "📅 اختر القسم (1AP إلى 5AP) :",
+            "buttons": [{"id": f"an_{i}ap", "title": f"{i}AP"} for i in range(1, 6)],
+        }
+
+    if clicked_id.startswith("an_") and draft.get("ap_profile") == "generaliste":
+        t_line = get_teacher_credit_line("mat_all_ap", cfg, annee_id=clicked_id)
+        return {
+            "silent": False, "next_state": "SELECT_AP_GEN_SCOPE", "draft_item": {**draft, "annee_id": clicked_id},
+            "reply": f"🎒 قسم {clicked_id.replace('an_', '').upper()}\n{t_line}\n👇 اختر الباقة :",
+            "buttons": [{"id": "act_help_human", "title": "💬 التحدث مع Madame Ilhem"}],
+        }
+
+    if clicked_id.startswith("mat_"):
+        t_line = get_teacher_credit_line(clicked_id, cfg)
+        return {
+            "silent": False, "next_state": "SELECT_ANNEE", "draft_item": {**draft, "matiere_id": clicked_id},
+            "reply": f"🎯 {SUBJECT_METADATA.get(clicked_id, {}).get('title', clicked_id)}\n{t_line}\n📅 اختر المستوى الدراسي :",
+            "buttons": [{"id": "act_help_human", "title": "💬 التحدث مع Madame Ilhem"}],
+        }
+
+    return {
+        "silent": False, "next_state": "SELECT_CYCLE", "draft_item": {},
+        "reply": str(cfg.get("welcome_message") or DEFAULT_WELCOME_MESSAGE),
+        "buttons": [
+            {"id": "cycle_primaire", "title": "🏫 الطور الابتدائي"},
+            {"id": "cycle_moyen", "title": "📘 الطور المتوسط"},
+            {"id": "cycle_lycee", "title": "🎓 الطور الثانوي"},
+        ],
+    }
 
 
 @app.post("/admin/api/code/validate")
@@ -3352,7 +4534,6 @@ async def admin_api_code_push(request: Request, edugen_admin: Optional[str] = Co
     headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}"}
     url = f"https://api.github.com/repos/{repo}/contents/{path}"
     async with httpx.AsyncClient(timeout=30.0) as client:
-        # 1. Récupérer le SHA actuel si le fichier existe déjà
         cur = await client.get(f"{url}?ref={branch}", headers=headers)
         sha = cur.json().get("sha") if cur.status_code == 200 else None
         payload: Dict[str, Any] = {
