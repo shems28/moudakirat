@@ -3583,8 +3583,8 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
         <button class="btn btn-sec btn-sm" onclick="indexDrive()">📂 Ré-indexer Drive</button>
       </h2>
       <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
-        <input type="text" id="idx_search" placeholder="Filtrer par nom, matière, niveau (ex: 3AS, 1AP, Maths)..." style="flex:1;min-width:220px" oninput="renderIndexTable()">
-        <select id="idx_qc_filter" style="width:auto" onchange="renderIndexTable()">
+        <input type="text" id="idx_search" placeholder="Filtrer par nom, matière, niveau (ex: 3AS, 1AP, Maths)..." style="flex:1;min-width:220px" oninput="IDX_PAGE=1;loadIndex()">
+        <select id="idx_qc_filter" style="width:auto" onchange="IDX_PAGE=1;loadIndex()">
           <option value="ALL">Tous les statuts QC</option>
           <option value="PASS">✅ PASS (≥80)</option>
           <option value="WARN">⚠️ WARN (60-79)</option>
@@ -3592,11 +3592,19 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
           <option value="NONE">⏳ Non audité</option>
         </select>
       </div>
+      <div id="qc_summary_bar" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:12.5px"></div>
       <div style="overflow-x:auto">
         <table>
           <thead><tr><th>Niveau / Matière</th><th>Fichier Drive</th><th>Score QC</th><th>Règles HR échouées</th><th>Action</th></tr></thead>
           <tbody id="index_body"><tr><td colspan="5" style="color:#94a3b8">Cliquez sur l'onglet pour charger l'index...</td></tr></tbody>
         </table>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:8px;flex-wrap:wrap">
+        <span id="idx_page_info" style="font-size:12.5px;color:#94a3b8">Page 1 / 1</span>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-sec btn-sm" onclick="changeIdxPage(-1)">⬅️ Précédent</button>
+          <button class="btn btn-sec btn-sm" onclick="changeIdxPage(1)">Suivant ➡️</button>
+        </div>
       </div>
     </div>
 
@@ -3946,27 +3954,36 @@ async function indexDrive(){
 
 /* --- INDEX & QC MOUDAKIRATS --- */
 let RES_ITEMS = [];
+let IDX_PAGE = 1;
+let IDX_TOTAL_PAGES = 1;
+function changeIdxPage(delta){
+  const np=Math.max(1, Math.min(IDX_TOTAL_PAGES, IDX_PAGE+delta));
+  if(np!==IDX_PAGE){ IDX_PAGE=np; loadIndex(); }
+}
 async function loadIndex(){
   loadResources();
-  const r=await fetch('/admin/api/index/list');
+  const q=encodeURIComponent(document.getElementById('idx_search').value||'');
+  const qf=encodeURIComponent(document.getElementById('idx_qc_filter').value||'ALL');
+  const r=await fetch('/admin/api/index/list?page='+IDX_PAGE+'&page_size=50&q='+q+'&qc_status='+qf);
   if(!r.ok) return;
   const d=await r.json();
   INDEX_ITEMS=d.files||[];
-  document.getElementById('idx_count_badge').textContent=INDEX_ITEMS.length+' fiches';
-  document.getElementById('drive_diag_banner').style.display=INDEX_ITEMS.length===0?'block':'none';
+  IDX_PAGE=d.page||1;
+  IDX_TOTAL_PAGES=d.total_pages||1;
+  const sm=d.summary||{total:0,PASS:0,WARN:0,FAIL:0,NONE:0};
+  document.getElementById('idx_count_badge').textContent=(sm.total||0)+' fiches';
+  document.getElementById('drive_diag_banner').style.display=(sm.total||0)===0?'block':'none';
+  document.getElementById('qc_summary_bar').innerHTML=
+    `<span class="badge b-on">✅ PASS: ${sm.PASS||0}</span> `+
+    `<span class="badge b-warn">⚠️ WARN: ${sm.WARN||0}</span> `+
+    `<span class="badge b-off">❌ FAIL: ${sm.FAIL||0}</span> `+
+    `<span class="badge b-blue">⏳ Non audité: ${sm.NONE||0}</span>`;
+  document.getElementById('idx_page_info').textContent='Page '+IDX_PAGE+' / '+IDX_TOTAL_PAGES+' ('+(d.count||0)+' résultats)';
   renderIndexTable();
 }
 
 function renderIndexTable(){
-  const q=(document.getElementById('idx_search').value||'').toLowerCase();
-  const qf=document.getElementById('idx_qc_filter').value;
-  const rows=INDEX_ITEMS.filter(f=>{
-    const hay=(f.file_name+' '+f.level_code+' '+f.matiere_id+' '+f.cycle_id).toLowerCase();
-    if(q && !hay.includes(q)) return false;
-    const st=f.qc?f.qc.status:'NONE';
-    if(qf!=='ALL' && st!==qf) return false;
-    return true;
-  }).slice(0, 150);
+  const rows=INDEX_ITEMS;
   const tbody=document.getElementById('index_body');
   if(!rows.length){ tbody.innerHTML='<tr><td colspan="5" style="color:#94a3b8">Aucune fiche correspondante.</td></tr>'; return; }
   tbody.innerHTML=rows.map(f=>{
@@ -4287,17 +4304,47 @@ async def admin_api_index_drive(request: Request, edugen_admin: Optional[str] = 
 
 
 @app.get("/admin/api/index/list")
-async def admin_api_index_list(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+async def admin_api_index_list(
+    request: Request,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=10, le=200),
+    q: str = Query(""),
+    qc_status: str = Query("ALL"),
+    edugen_admin: Optional[str] = Cookie(default=None),
+):
     if not _is_panel_authenticated(request, edugen_admin):
         raise HTTPException(status_code=401, detail="Non authentifié")
     files = db.list_all_indexed_files()
     qc_map = db.get_all_qc_reports()
-    enriched = []
+    ql = q.strip().lower()
+    qc_f = qc_status.strip().upper()
+    summary = {"total": len(files), "PASS": 0, "WARN": 0, "FAIL": 0, "NONE": 0}
+    filtered = []
     for f in files:
         fid = str(f.get("file_id") or "")
         safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", fid)[:180]
-        enriched.append({**f, "qc": qc_map.get(safe_id)})
-    return {"count": len(enriched), "files": enriched}
+        qc_rep = qc_map.get(safe_id)
+        st = (qc_rep or {}).get("status", "NONE")
+        summary[st] = summary.get(st, 0) + 1
+        if qc_f != "ALL" and st != qc_f:
+            continue
+        if ql:
+            hay = f"{f.get('file_name','')} {f.get('level_code','')} {f.get('matiere_id','')} {f.get('cycle_id','')}".lower()
+            if ql not in hay:
+                continue
+        filtered.append({**f, "qc": qc_rep})
+    total_filtered = len(filtered)
+    total_pages = max(1, (total_filtered + page_size - 1) // page_size)
+    page = min(page, total_pages)
+    start = (page - 1) * page_size
+    return {
+        "count": total_filtered,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "summary": summary,
+        "files": filtered[start:start + page_size],
+    }
 
 
 def _download_drive_raw_bytes(file_id: str) -> bytes:
