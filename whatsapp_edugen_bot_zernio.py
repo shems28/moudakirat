@@ -102,7 +102,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
-logger = logging.getLogger("WhatsAppBotCloudRunV46")
+logger = logging.getLogger("WhatsAppBotEduGenV51")
 
 
 class Config:
@@ -923,7 +923,7 @@ def detect_available_styles_for_files(files: List[Dict[str, Any]]) -> List[Dict[
     """Détecte les différentes formes de fiches disponibles via sous-dossiers ET mots-clés de noms de fichiers."""
     found: Dict[str, Dict[str, Any]] = {}
     for f in files:
-        hay = f"{f.get('folder_path', '')} {f.get('file_name', '')}".lower()
+        hay = f"{f.get('folder_path', '')} {f.get('macro_unit', '')} {f.get('micro_seq', '')} {f.get('file_name', '')}".lower()
         matched = False
         for sid, label, kws in _STYLE_PATTERNS:
             if any(k in hay for k in kws):
@@ -1477,6 +1477,7 @@ class FirestoreDatabase:
     def query_indexed_files(
         self, cycle_id: str, matiere_id: str, level_code: str,
         resource_codes: Optional[List[str]] = None, custom_filter: Optional[str] = None,
+        style_id: str = "",
     ) -> List[Dict[str, Any]]:
         if matiere_id == "mat_all_ap":
             target_mats = PRIMAIRE_GENERALISTE_MATIERES_BY_LEVEL.get(level_code.upper(), PRIMAIRE_GENERALISTE_MATIERES_BY_LEVEL["4AP"])
@@ -1496,6 +1497,12 @@ class FirestoreDatabase:
             res_set = set(resource_codes)
             rows = [r for r in rows if r.get("resource_code", "02") in res_set]
 
+        if style_id and style_id not in ("style_standard", "style_custom_inspector"):
+            kws = next((k for sid, _, k in _STYLE_PATTERNS if sid == style_id), ())
+            if kws:
+                styled = [r for r in rows if any(k in f"{r.get('folder_path','')} {r.get('macro_unit','')} {r.get('micro_seq','')} {r.get('file_name','')}".lower() for k in kws)]
+                if styled:
+                    rows = styled
         rows.sort(key=lambda r: (r.get("matiere_id", ""), r.get("level_code", ""), r.get("macro_unit", ""), r.get("micro_seq", ""), r.get("file_name", "")))
 
         if custom_filter and rows:
@@ -1890,7 +1897,7 @@ class GoogleWorkspaceDeliveryAndSupportService:
         target_folder = (folder_id or Config.OCR_RUN_FOLDER_ID or "").strip()
         if not target_folder:
             return {"status": "error", "error": "OCR_RUN_FOLDER_ID non configuré", "indexed_resources": 0}
-        svc = self._get_drive_service()
+        svc = self._get_drive_client()
         if svc is None:
             return {"status": "error", "error": "Google Drive API non initialisée", "indexed_resources": 0}
 
@@ -1909,6 +1916,8 @@ class GoogleWorkspaceDeliveryAndSupportService:
                     fields="nextPageToken, files(id, name, mimeType, size, webViewLink)",
                     pageSize=200,
                     pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
                 ).execute()
                 for f in resp.get("files", []):
                     mt = f.get("mimeType", "")
@@ -2068,7 +2077,7 @@ class GoogleWorkspaceDeliveryAndSupportService:
         for item in cart_items:
             matched = db.query_indexed_files(
                 item["cycle_id"], item["matiere_id"], item.get("level_code", ""),
-                item.get("allowed_resource_codes") or ["02"], item.get("custom_note", ""),
+                item.get("allowed_resource_codes") or ["02"], item.get("custom_note", ""), style_id=str(item.get("style_id", "")),
             )
             for mf in matched:
                 if mf["file_id"] in seen_ids or str(mf["file_id"]).startswith(("DEMO_", "CURR_")):
@@ -2320,7 +2329,7 @@ def build_catalog_item(
 def get_exact_titles_and_locked_preview(phone: str, item: Dict[str, Any]) -> Tuple[List[str], Optional[Dict[str, Any]], int]:
     indexed_files = db.query_indexed_files(
         item["cycle_id"], item["matiere_id"], item["level_code"],
-        item.get("allowed_resource_codes") or ["02"], item.get("custom_note", ""),
+        item.get("allowed_resource_codes") or ["02"], item.get("custom_note", ""), style_id=str(item.get("style_id", "")),
     )
     titles = [f["file_name"] for f in indexed_files] if indexed_files else [f"[{item['level_code']}] مذكرات الدروس والأنشطة قابلة للتعديل"]
     locked_file, req_count = db.get_or_lock_preview_file(phone, f"{item['cycle_id']}__{item['matiere_id']}", indexed_files)
@@ -2773,7 +2782,7 @@ async def _run_custom_sample_generation(job_id: str, file_bytes: bytes, kind: st
             # Pipeline Hybride : Gemini Vision/Text sandboxé (anti-injection) -> python-docx
             pipeline_used = "HYBRID_SANDBOX_AI_SCRIPT"
             schema = {"header_fields": ["المؤسسة", "الأستاذ(ة)", "المستوى", "الميدان / الوحدة", "الهدف التعلمي"], "columns": ["المراحل", "سير الوضعية التعلمية", "التقويم / الملاحظات"]}
-            if ai_assistant.client is not None:
+            if ai_assistant.gemini_client is not None:
                 try:
                     mime_guess = "application/pdf" if kind == "PDF" else "image/jpeg"
                     prompt_safe = (
@@ -2966,8 +2975,16 @@ async def re_prompt_current_step_buttons(phone: str, conv_id: str, session: Dict
         await send_annee_menu(conv_id, draft["cycle_id"], draft.get("matiere_id", ""), ai_prefix)
     elif state == "SELECT_AP_GEN_SCOPE" and draft.get("annee_id"):
         await send_primaire_generaliste_scope_menu(conv_id, draft["annee_id"], ai_prefix)
+    elif state == "SELECT_STYLE" and draft.get("cycle_id") and draft.get("matiere_id") and draft.get("annee_id"):
+        await send_style_choice_menu(phone, conv_id, draft["cycle_id"], draft["matiere_id"], draft["annee_id"], ai_prefix)
+    elif state == "WAIT_INSPECTOR_TEMPLATE":
+        await wa.send_text(conv_id, _prepend_ai(ai_prefix, "📎 أرسل نموذج مفتشك الآن بصيغة *Word (.docx)* أو *PDF* أو صورة *Scan* واضحة لتوليد عيّنة تجريبية خلال 10 دقائق."))
+    elif state == "CUSTOM_SAMPLE_GENERATING":
+        await wa.send_text(conv_id, "⏳ عيّنتك التجريبية قيد الإعداد حالياً وستصلك هنا خلال دقائق...")
+    elif state == "CUSTOM_SAMPLE_SENT":
+        await wa.send_reply_buttons(conv_id, _prepend_ai(ai_prefix, "👇 لإتمام طلبك المخصّص حسب نموذج المفتش (1.5×) :"), [("act_custom_choose_formule", "✅ اختيار الصيغة والطلب"), ("act_help_human", "💬 Madame Ilhem")])
     elif state == "SELECT_TYPE" and draft.get("cycle_id") and draft.get("matiere_id") and draft.get("annee_id"):
-        await send_formule_pricing_menu(conv_id, draft["cycle_id"], draft["matiere_id"], draft["annee_id"], ai_prefix)
+        await send_formule_pricing_menu(conv_id, draft["cycle_id"], draft["matiere_id"], draft["annee_id"], ai_prefix, is_custom_inspector=bool(draft.get("is_custom_inspector")))
     elif state == "WAIT_CUSTOM_TEXT" and draft:
         await send_custom_unit_or_sequence_prompt(conv_id, draft)
     elif state == "SELECT_SUPPLEMENTS" and draft.get("sku"):
@@ -3024,6 +3041,22 @@ async def trigger_post_payment_flow(order_id: int) -> None:
         return
     phone = order["phone"]
     conv_id = order["conversation_id"] or db.get_session(phone).get("conversation_id", "")
+    cart = order.get("cart") or []
+    if any(bool(i.get("is_custom_inspector")) for i in cart):
+        jid = db.create_custom_job({
+            "phone": phone, "conversation_id": conv_id, "order_id": order_id,
+            "matiere_id": cart[0].get("matiere_id", ""), "annee_id": cart[0].get("annee_id", ""),
+            "total_dzd": order.get("total_dzd", 0), "status": "PAID_READY_TO_LAUNCH",
+        })
+        await wa.send_text(conv_id, f"🎉 *تم تأكيد الدفع للطلب المخصّص #{order_id} (`{jid}`) !*\nتم إشعار *Madame Ilhem BOUCHERIT* لإطلاق التوليد حسب نموذج مفتشك وتسليمك المجلد قريباً.")
+        admin_conv = db.get_admin_conversation_id()
+        if admin_conv:
+            await wa.send_reply_buttons(
+                admin_conv,
+                f"🎨 *طلب Sur-Mesure مدفوع #{order_id}* (`{jid}`)\n👤 +{phone} | 💰 {order.get('total_dzd', 0)} دج\n🎯 {cart[0].get('matiere_label', '')} ({cart[0].get('annee_label', '')})",
+                [(f"admin_custom_launch_{jid}", "🚀 إطلاق التوليد (1 Clic)"), ("act_new_search", "📋 لاحقاً")],
+            )
+        return
     email = extract_and_fix_email(order.get("email") or db.get_session(phone).get("email") or "")
     if email:
         await finalize_clone_delivery_for_order(order_id, email)
@@ -3252,9 +3285,15 @@ def _resolve_deterministic_action(text_body: str, state: str) -> str:
         return "ap_prof_specialiste"
 
     # 4. Boutons pôles lycée / moyen envoyés en texte brut
-    for pid, pinfo in {**LYCEE_POLES, **MOYEN_POLES}.items():
-        title_clean = re.sub(r"[^\w\u0600-\u06FF ]+", "", pinfo.get("title", "")).strip().lower()
-        if title_clean and title_clean in t:
+    _POLE_TEXT_MAP = {
+        "pole_lycee_sc": ("علوم وتكنولوجيا", "sciences", "scientifique"),
+        "pole_lycee_lit": ("آداب", "فلسفة", "تسيير", "lettres", "gestion"),
+        "pole_lycee_lang": ("اللغات الأجنبية", "langues"),
+        "pole_moyen_fond": ("عربية/علوم/اجتماعيات", "fondamentale"),
+        "pole_moyen_lang_spe": ("لغات/إعلام/بدنية", "langues/info"),
+    }
+    for pid, toks in _POLE_TEXT_MAP.items():
+        if any(tok in t for tok in toks):
             return pid
 
     return ""
@@ -3601,8 +3640,8 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         cycle_id = draft.get("cycle_id", "cycle_moyen")
         draft["matiere_id"] = clicked_id
         if cycle_id == "cycle_primaire" and draft.get("ap_profile") == "generaliste" and draft.get("annee_id"):
-            db.update_session(phone, state="SELECT_TYPE", draft_item=draft, conversation_id=conv_id)
-            await send_formule_pricing_menu(conv_id, cycle_id, clicked_id, draft["annee_id"])
+            db.update_session(phone, state="SELECT_STYLE", draft_item=draft, conversation_id=conv_id)
+            await send_style_choice_menu(phone, conv_id, cycle_id, clicked_id, draft["annee_id"])
             return
         db.update_session(phone, state="SELECT_ANNEE", draft_item=draft, conversation_id=conv_id)
         await send_annee_menu(conv_id, cycle_id, clicked_id)
@@ -3654,10 +3693,10 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         return
     if clicked_id in QUICK_UNITE_BUTTONS or clicked_id in QUICK_SEQUENCE_BUTTONS:
         label = QUICK_UNITE_BUTTONS.get(clicked_id) or QUICK_SEQUENCE_BUTTONS.get(clicked_id) or ""
-        await send_preview_and_confirm_buttons(phone, conv_id, build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], draft["type_id"], draft.get("selected_supplements", []), custom_note=label))
+        await send_preview_and_confirm_buttons(phone, conv_id, build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], draft["type_id"], draft.get("selected_supplements", []), custom_note=label, is_custom_inspector=bool(draft.get("is_custom_inspector")), style_id=str(draft.get("style_id", ""))))
         return
     if state == "WAIT_CUSTOM_TEXT" and text_body and not clicked_id:
-        await send_preview_and_confirm_buttons(phone, conv_id, build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], draft["type_id"], draft.get("selected_supplements", []), custom_note=text_body))
+        await send_preview_and_confirm_buttons(phone, conv_id, build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], draft["type_id"], draft.get("selected_supplements", []), custom_note=text_body, is_custom_inspector=bool(draft.get("is_custom_inspector")), style_id=str(draft.get("style_id", ""))))
         return
 
     if clicked_id == "act_edit_supps" and draft.get("sku"):
@@ -3670,10 +3709,10 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
             cur_supps.remove(supp_id)
         elif supp_id in SUPPLEMENTS_CATALOG:
             cur_supps.append(supp_id)
-        await send_supplements_upsell_menu(phone, conv_id, build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], draft["type_id"], cur_supps, draft.get("custom_note", "")))
+        await send_supplements_upsell_menu(phone, conv_id, build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], draft["type_id"], cur_supps, draft.get("custom_note", ""), is_custom_inspector=bool(draft.get("is_custom_inspector")), style_id=str(draft.get("style_id", ""))))
         return
     if clicked_id == "supp_add_all_3":
-        updated = build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], draft["type_id"], list(SUPPLEMENTS_CATALOG.keys()), draft.get("custom_note", ""))
+        updated = build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], draft["type_id"], list(SUPPLEMENTS_CATALOG.keys()), draft.get("custom_note", ""), is_custom_inspector=bool(draft.get("is_custom_inspector")), style_id=str(draft.get("style_id", "")))
         await send_payment_instructions(phone, conv_id, cart + [updated])
         return
     if clicked_id == "supp_done_continue":
@@ -3785,12 +3824,12 @@ async def _handle_ai_response_and_route(
 # ==============================================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Démarrage Bot WhatsApp v4.6 (Firebase Cloud Run + Firestore)")
+    logger.info("Démarrage Bot WhatsApp EduGen v5.1 (Panel + CRM + QC + Sur-Mesure)")
     yield
     await wa.close()
 
 
-app = FastAPI(title="WhatsApp EduGen Bot v4.6 (Cloud Run + Firestore)", version="5.1.0", lifespan=lifespan)
+app = FastAPI(title="WhatsApp EduGen Bot v5.1", version="5.1.0", lifespan=lifespan)
 
 
 def verify_zernio_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:
@@ -3889,7 +3928,7 @@ def _get_panel_password() -> str:
 
 def _make_panel_cookie_token() -> str:
     pw = _get_panel_password()
-    return hmac.new(pw.encode("utf-8"), b"edugen-admin-session-v49", hashlib.sha256).hexdigest()
+    return hmac.new(pw.encode("utf-8"), b"edugen-admin-session-v51", hashlib.sha256).hexdigest()
 
 
 def _is_panel_authenticated(request: Request, cookie_val: Optional[str]) -> bool:
@@ -4069,7 +4108,7 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
           <option value="L7_DEMANDE_HUMAIN">🙋‍♀️ L7 — Demande Madame Ilhem</option>
           <option value="MUTED">⏸️ En pause</option>
         </select>
-        <a href="/admin/api/crm/export.csv" class="btn btn-sec btn-sm">📥 Export CSV</a>
+        <a id="crm_csv_link" href="/admin/api/crm/export.csv" class="btn btn-sec btn-sm">📥 Export CSV</a>
         <button class="btn btn-sec btn-sm" onclick="loadAll()">🔄</button>
       </h2>
       <div id="funnel_pills" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px"></div>
@@ -4081,6 +4120,15 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
         <table>
           <thead><tr><th>Numéro</th><th>Étape</th><th>Dernier message</th><th>Statut</th><th>Actions</th></tr></thead>
           <tbody id="sessions_body"><tr><td colspan="5" style="color:#94a3b8">Chargement...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h2>🎨 Commandes Sur-Mesure Inspecteur (1.5×) <span id="cj_badge" class="badge b-warn">0</span></h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>ID</th><th>Client</th><th>Matière / Niveau</th><th>Statut</th><th>Action 1-Clic</th></tr></thead>
+          <tbody id="custom_jobs_body"><tr><td colspan="5" style="color:#94a3b8">Aucune commande sur-mesure.</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -4373,7 +4421,6 @@ function renderCallbacks(){
 
 function pickFunnelList(listId){
   document.getElementById('crm_filter').value=listId;
-  renderFunnelPills(d.funnel_counts);
   renderSessions();
 }
 function renderFunnelPills(counts){
@@ -4393,6 +4440,8 @@ function getFilteredSessions(){
 }
 
 function renderSessions(){
+  const fval=document.getElementById('crm_filter').value||'ALL';
+  const csvL=document.getElementById('crm_csv_link'); if(csvL) csvL.href='/admin/api/crm/export.csv?funnel_list='+encodeURIComponent(fval);
   const tbody=document.getElementById('sessions_body');
   const rows=getFilteredSessions();
   const now=Math.floor(Date.now()/1000);
@@ -4461,6 +4510,8 @@ async function loadAll(){
   renderTeachers();
   renderFaqs();
   renderCallbacks();
+  renderFunnelPills(d.funnel_counts);
+  renderCustomJobs(d.custom_jobs||[]);
   renderSessions();
 }
 
@@ -4722,6 +4773,28 @@ async function runMenSplit(){
   document.getElementById('men_out').innerHTML='<b>T1:</b> '+(sp.T1||[]).join(', ')+'<br><b>T2:</b> '+(sp.T2||[]).join(', ')+'<br><b>T3:</b> '+(sp.T3||[]).join(', ');
 }
 
+
+function renderCustomJobs(jobs){
+  document.getElementById('cj_badge').textContent=jobs.length;
+  const tbody=document.getElementById('custom_jobs_body');
+  if(!jobs.length){ tbody.innerHTML='<tr><td colspan="5" style="color:#94a3b8">Aucune commande sur-mesure.</td></tr>'; return; }
+  tbody.innerHTML=jobs.map(j=>`<tr>
+    <td><code>${esc(j.job_id)}</code></td>
+    <td><b>+${esc(j.phone)}</b></td>
+    <td>${esc(j.matiere_id)} / ${esc(j.annee_id)}</td>
+    <td><span class="badge b-warn">${esc(j.status)}</span></td>
+    <td style="white-space:nowrap">
+      <button class="btn btn-primary btn-sm" onclick="launchCustomJob('${esc(j.job_id)}')">🚀 Lancer</button>
+      <a href="https://wa.me/${esc(j.phone)}" target="_blank" class="btn btn-blue btn-sm">💬</a>
+    </td>
+  </tr>`).join('');
+}
+async function launchCustomJob(job_id){
+  const r=await fetch('/admin/api/custom/launch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({job_id})});
+  const d=await r.json();
+  if(r.ok){ toast('🚀 Sur-mesure '+job_id+' lancé !'); loadAll(); } else { toast('❌ '+(d.detail||'Erreur'), true); }
+}
+
 loadAll();
 </script></body></html>"""
 
@@ -4836,6 +4909,21 @@ async def admin_api_crm_export(request: Request, funnel_list: str = Query("ALL")
     return PlainTextResponse(content=buf.getvalue(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": "attachment; filename=crm_edugen_whatsapp.csv"})
 
 
+@app.post("/admin/api/custom/launch")
+async def admin_api_custom_launch(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    jid = str(body.get("job_id") or "").strip()
+    job = db.get_custom_job(jid)
+    if not job:
+        raise HTTPException(status_code=404, detail="Commande sur-mesure introuvable")
+    db.update_custom_job(jid, {"status": "LAUNCHED_BY_ADMIN"})
+    if job.get("conversation_id"):
+        await wa.send_text(job["conversation_id"], f"🚀 تم إطلاق إعداد حقيبتك المخصّصة حسب نموذج مفتشك (`{jid}`)! ستصلك نسخة Google Drive الخاصة بك فور الانتهاء.")
+    return {"status": "ok", "job_id": jid}
+
+
 @app.post("/admin/api/crm/relance")
 async def admin_api_crm_relance(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
     if not _is_panel_authenticated(request, edugen_admin):
@@ -4907,10 +4995,10 @@ async def admin_api_index_list(
 
 
 def _download_drive_raw_bytes(file_id: str) -> bytes:
-    svc = drive_service._get_drive_service()
+    svc = drive_service._get_drive_client()
     if svc is None:
         raise RuntimeError("Google Drive API non initialisée")
-    req = svc.files().get_media(fileId=file_id)
+    req = svc.files().get_media(fileId=file_id, supportsAllDrives=True)
     buf = io.BytesIO()
     downloader = MediaIoBaseDownload(buf, req)
     done = False
@@ -5043,7 +5131,7 @@ async def admin_api_simulate(request: Request, edugen_admin: Optional[str] = Coo
             }
         return {
             "silent": False, "next_state": "SELECT_MATIERE", "draft_item": draft,
-            "reply": f"✅ تم اختيار {CYCLES[clicked_id]['title']} — اختر القطب / المادة :",
+            "reply": f"✅ تم اختيار {CYCLES[clicked_id]} — اختر القطب / المادة :",
             "buttons": [{"id": "mat_maths", "title": "الرياضيات"}, {"id": "mat_francais", "title": "اللغة الفرنسية"}, {"id": "mat_amazigh", "title": "اللغة الأمازيغية"}],
         }
 
