@@ -120,7 +120,7 @@ class Config:
     USE_BACKGROUND_TASKS: bool = os.getenv("USE_BACKGROUND_TASKS", "true").lower() == "true"
     ADMIN_PANEL_PASSWORD: str = os.getenv("ADMIN_PANEL_PASSWORD", "")
     GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
-    GITHUB_REPO: str = os.getenv("GITHUB_REPO", "shems28/moudakirat")
+    GITHUB_REPO: str = os.getenv("GITHUB_REPO", "shems28/moudakiratgemini")
     GITHUB_BRANCH: str = os.getenv("GITHUB_BRANCH", "main")
     RENDER_DEPLOY_HOOK_URL: str = os.getenv("RENDER_DEPLOY_HOOK_URL", "")
     FIRESTORE_PROJECT_ID: str = os.getenv("FIRESTORE_PROJECT_ID", os.getenv("GOOGLE_CLOUD_PROJECT", ""))
@@ -3943,7 +3943,7 @@ def _is_panel_authenticated(request: Request, cookie_val: Optional[str]) -> bool
 
 def _get_github_creds(cfg: Dict[str, Any]) -> Tuple[str, str, str]:
     token = (cfg.get("github_token") or Config.GITHUB_TOKEN or "").strip()
-    repo = (cfg.get("github_repo") or Config.GITHUB_REPO or "shems28/moudakirat").strip()
+    repo = (cfg.get("github_repo") or Config.GITHUB_REPO or "shems28/moudakiratgemini").strip()
     branch = (cfg.get("github_branch") or Config.GITHUB_BRANCH or "main").strip()
     return token, repo, branch
 
@@ -4276,7 +4276,7 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="card">
         <h2>🔗 Connexion GitHub & Render Deploy Hook</h2>
         <label>Dépôt GitHub (owner/repo)</label>
-        <input type="text" id="github_repo" placeholder="shems28/moudakirat">
+        <input type="text" id="github_repo" placeholder="shems28/moudakiratgemini">
         <label>Branche</label>
         <input type="text" id="github_branch" placeholder="main">
         <label>GitHub Personal Access Token (scope repo)</label>
@@ -4502,7 +4502,7 @@ async function loadAll(){
   document.getElementById('welcome_message').value=c.welcome_message||'';
   document.getElementById('blacklist_phones').value=(c.blacklist_phones||[]).join('\n');
   document.getElementById('trigger_keywords').value=(c.trigger_keywords||[]).join(', ');
-  document.getElementById('github_repo').value=c.github_repo||'shems28/moudakirat';
+  document.getElementById('github_repo').value=c.github_repo||'shems28/moudakiratgemini';
   document.getElementById('github_branch').value=c.github_branch||'main';
   document.getElementById('render_deploy_hook_url').value=c.render_deploy_hook_url||'';
   document.getElementById('ocr_run_folder_id').value=c.ocr_run_folder_id||'10wQlbjF3lsZLTQ0vhoy26Wf6PvQe7KwH';
