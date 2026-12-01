@@ -60,6 +60,16 @@ from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Header, Qu
 from fastapi.responses import JSONResponse, HTMLResponse, RedirectResponse, PlainTextResponse
 
 try:
+    import psycopg2
+    from psycopg2.extras import Json as PgJson, execute_values as pg_execute_values
+    PSYCOPG2_AVAILABLE = True
+except ImportError:
+    psycopg2 = None  # type: ignore
+    PgJson = None  # type: ignore
+    pg_execute_values = None  # type: ignore
+    PSYCOPG2_AVAILABLE = False
+
+try:
     from google.cloud import firestore
     from google.api_core.exceptions import AlreadyExists
     FIRESTORE_AVAILABLE = True
@@ -123,6 +133,8 @@ class Config:
     GITHUB_REPO: str = os.getenv("GITHUB_REPO", "shems28/moudakirat")
     GITHUB_BRANCH: str = os.getenv("GITHUB_BRANCH", "main")
     RENDER_DEPLOY_HOOK_URL: str = os.getenv("RENDER_DEPLOY_HOOK_URL", "")
+    # --- Base de données Neon PostgreSQL (prioritaire si DATABASE_URL défini, zéro limite 429) ---
+    DATABASE_URL: str = os.getenv("DATABASE_URL", os.getenv("NEON_DATABASE_URL", "")).strip()
     FIRESTORE_PROJECT_ID: str = os.getenv("FIRESTORE_PROJECT_ID", os.getenv("GOOGLE_CLOUD_PROJECT", ""))
     FIRESTORE_DATABASE: str = os.getenv("FIRESTORE_DATABASE", "(default)")
 
@@ -181,8 +193,13 @@ class Config:
     RELANCE_STAGE_2_MINUTES: int = int(os.getenv("RELANCE_STAGE_2_MINUTES", "1080"))
     RELANCE_FLASH_DISCOUNT_PCT: int = int(os.getenv("RELANCE_FLASH_DISCOUNT_PCT", "10"))
 
-    # --- Google Credentials & IA ---
+    # --- Google Credentials & IA (Chaîne gratuite : GroqCloud -> OpenRouter -> Gemini) ---
     GOOGLE_SERVICE_ACCOUNT_JSON: str = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
+    GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
+    GROQ_MODEL: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    GROQ_WHISPER_MODEL: str = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
+    OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "")
+    OPENROUTER_MODEL: str = os.getenv("OPENROUTER_MODEL", "openrouter/free")
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     GEMINI_FALLBACK_MODELS: List[str] = [
@@ -1269,6 +1286,10 @@ DEFAULT_PANEL_CONFIG: Dict[str, Any] = {
     "restrict_menus_to_active_subjects": True,
     "auto_detect_ad_subject": True,
     "ad_subject_keywords": DEFAULT_AD_SUBJECT_KEYWORDS,
+    "groq_api_key": "",
+    "groq_model": Config.GROQ_MODEL,
+    "openrouter_api_key": "",
+    "openrouter_model": Config.OPENROUTER_MODEL,
 }
 
 
@@ -1321,6 +1342,7 @@ class FirestoreDatabase:
         self._qc_reports_cache: Tuple[float, Dict[str, Dict[str, Any]]] = (0.0, {})
         self._sessions_cache: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
         self._session_mem_cache: Dict[str, Dict[str, Any]] = {}
+        self._dedup_mem_cache: Dict[str, float] = {}
         self._sample_quota_cache: Dict[str, List[str]] = {}
         self._preview_url_cache: Dict[str, Tuple[float, str, str]] = {}
         self._panel_config_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
@@ -1395,18 +1417,18 @@ class FirestoreDatabase:
         return self.client
 
     def mark_event_if_new(self, event_id: str) -> bool:
+        """Déduplication webhook 100% RAM (TTL 15 min) : 0 écriture Firestore par message (économise ~60% du quota)."""
         if not event_id:
             return True
-        fs = self._require()
-        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", event_id)[:180]
-        try:
-            fs.collection("processed_webhook_events").document(safe_id).create({"processed_at": int(time.time())})
-            return True
-        except AlreadyExists:
+        now = time.time()
+        # Purge légère si > 2000 entrées
+        if len(self._dedup_mem_cache) > 2000:
+            cutoff = now - 900.0
+            self._dedup_mem_cache = {k: ts for k, ts in self._dedup_mem_cache.items() if ts > cutoff}
+        if event_id in self._dedup_mem_cache and (now - self._dedup_mem_cache[event_id]) < 900.0:
             return False
-        except Exception as e:
-            logger.warning(f"Erreur dedupe Firestore: {e}")
-            return True
+        self._dedup_mem_cache[event_id] = now
+        return True
 
     def get_setting(self, key: str, default: str = "") -> str:
         if self.client is None or self._is_firestore_paused():
@@ -1894,8 +1916,8 @@ class FirestoreDatabase:
             return None, len(sent_ids), False
 
         real_pool = [c for c in candidate_files if not str(c.get("file_id", "")).startswith(("DEMO_", "CURR_"))] or candidate_files
-        # Priorité absolue aux fichiers Word (.docx) ou Google Docs exportables en .docx
-        docx_pool = [
+        # Priorité absolue aux fichiers Word (.docx) ou Google Docs < 3,8 Mo (limite upload-direct Zernio = 4 Mo)
+        docx_all = [
             c for c in real_pool
             if str(c.get("file_name", "")).lower().endswith(".docx")
             or c.get("mime_type") in (
@@ -1903,6 +1925,8 @@ class FirestoreDatabase:
                 "application/vnd.google-apps.document",
             )
         ] or real_pool
+        docx_under_limit = [c for c in docx_all if int(c.get("size_bytes") or 0) <= 3_800_000]
+        docx_pool = docx_under_limit or docx_all
 
         unseen = [c for c in docx_pool if c.get("file_id") not in sent_ids]
         chosen = random.choice(unseen if unseen else docx_pool)
@@ -1927,7 +1951,7 @@ class FirestoreDatabase:
     def get_session(self, phone: str, conversation_id: str = "") -> Dict[str, Any]:
         now = int(time.time())
         cached = self._session_mem_cache.get(phone)
-        if cached and (self.client is None or self._is_firestore_paused()):
+        if cached and (self.client is None or self._is_firestore_paused() or (now - int(cached.get("_cached_at", 0))) < 300):
             if conversation_id:
                 cached["conversation_id"] = conversation_id
             return dict(cached)
@@ -1972,6 +1996,7 @@ class FirestoreDatabase:
                     "last_user_text": str(d.get("last_user_text", "")),
                     "is_new_session": False,
                 }
+                sess["_cached_at"] = now
                 self._session_mem_cache[phone] = dict(sess)
                 return sess
             except Exception as e:
@@ -2021,7 +2046,9 @@ class FirestoreDatabase:
             "human_requested_at": cur.get("human_requested_at", 0),
             "updated_at": now,
         }
-        self._session_mem_cache[phone] = dict(updates)
+        mem_copy = dict(updates)
+        mem_copy["_cached_at"] = now
+        self._session_mem_cache[phone] = mem_copy
         if self.client is not None and not self._is_firestore_paused():
             try:
                 self.client.collection("user_sessions").document(phone).set(updates, merge=True, timeout=4.0)
@@ -2166,7 +2193,809 @@ class FirestoreDatabase:
         fs.collection("bot_settings").document("stats_counters").set({"support_actions_completed": firestore.Increment(1)}, merge=True)
 
 
-db = FirestoreDatabase()
+
+class NeonPostgresDatabase:
+    """
+    Backend PostgreSQL Serverless (Neon.tech) 100% compatible avec l'interface FirestoreDatabase.
+    - Zéro quota journalier 429 (1 Go gratuit par projet Neon, requêtes illimitées).
+    - Auto-création du schéma SQL au démarrage (aucune migration manuelle).
+    - Cache RAM léger pour config & catalogue + reconnexion automatique (Neon scale-to-zero).
+    """
+
+    backend_name = "neon_postgres"
+
+    def __init__(self, dsn: str):
+        self.dsn = dsn
+        self.client = True  # Compatibilité avec les checks `if db.client is not None:`
+        self._lock = threading.RLock()
+        self._dedup_mem_cache: Dict[str, float] = {}
+        self._panel_config_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
+        self._all_files_cache: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
+        self._catalog_mem_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._sample_quota_cache: Dict[str, List[str]] = {}
+        self._preview_url_cache: Dict[str, Tuple[float, str, str]] = {}
+        self._session_mem_cache: Dict[str, Dict[str, Any]] = {}
+        self._init_schema()
+
+    def _is_firestore_paused(self) -> bool:
+        return False
+
+    def _conn(self):
+        dsn = self.dsn
+        if "sslmode=" not in dsn and "localhost" not in dsn and "127.0.0.1" not in dsn:
+            sep = "&" if "?" in dsn else "?"
+            dsn = f"{dsn}{sep}sslmode=require"
+        return psycopg2.connect(dsn, connect_timeout=10)
+
+    def _init_schema(self) -> None:
+        ddl = """
+        CREATE TABLE IF NOT EXISTS kv_settings (
+            key TEXT PRIMARY KEY,
+            value_json JSONB NOT NULL,
+            updated_at BIGINT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS drive_catalog (
+            file_id TEXT PRIMARY KEY,
+            cycle_id TEXT NOT NULL,
+            matiere_id TEXT NOT NULL,
+            level_code TEXT NOT NULL,
+            resource_code TEXT NOT NULL DEFAULT '02',
+            folder_path TEXT NOT NULL DEFAULT '',
+            payload JSONB NOT NULL,
+            indexed_at BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_drive_catalog_lookup ON drive_catalog (cycle_id, matiere_id, level_code);
+        CREATE TABLE IF NOT EXISTS drive_qc_reports (
+            file_id TEXT PRIMARY KEY,
+            payload JSONB NOT NULL,
+            updated_at BIGINT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pedagogical_resources (
+            file_id TEXT PRIMARY KEY,
+            category TEXT NOT NULL,
+            payload JSONB NOT NULL,
+            indexed_at BIGINT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS preview_url_cache (
+            cache_key TEXT PRIMARY KEY,
+            public_url TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            uploaded_at BIGINT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_sample_quotas (
+            phone TEXT PRIMARY KEY,
+            sent_file_ids JSONB NOT NULL,
+            count INT NOT NULL,
+            updated_at BIGINT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            phone TEXT PRIMARY KEY,
+            state TEXT NOT NULL DEFAULT 'WELCOME',
+            conversation_id TEXT NOT NULL DEFAULT '',
+            updated_at BIGINT NOT NULL,
+            payload JSONB NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_sessions_state ON user_sessions (state);
+        CREATE INDEX IF NOT EXISTS idx_user_sessions_updated ON user_sessions (updated_at DESC);
+        CREATE TABLE IF NOT EXISTS used_receipts (
+            key TEXT PRIMARY KEY,
+            payload JSONB NOT NULL,
+            created_at BIGINT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS orders (
+            order_id BIGSERIAL PRIMARY KEY,
+            phone TEXT NOT NULL,
+            status TEXT NOT NULL,
+            payload JSONB NOT NULL,
+            created_at BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_orders_phone ON orders (phone, order_id DESC);
+        CREATE TABLE IF NOT EXISTS support_tickets (
+            id BIGSERIAL PRIMARY KEY,
+            phone TEXT NOT NULL,
+            order_id BIGINT NOT NULL,
+            payload JSONB NOT NULL,
+            created_at BIGINT NOT NULL
+        );
+        """
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(ddl)
+                    # Démarrer les IDs commandes à 1001 si vide
+                    cur.execute("SELECT setval(pg_get_serial_sequence('orders','order_id'), GREATEST((SELECT COALESCE(MAX(order_id), 1000) FROM orders), 1000), true);")
+            logger.info("Neon PostgreSQL initialisé et schéma vérifié.")
+        except Exception as e:
+            logger.error(f"Erreur initialisation schéma Neon PostgreSQL: {e}")
+
+    def mark_event_if_new(self, event_id: str) -> bool:
+        if not event_id:
+            return True
+        now = time.time()
+        with self._lock:
+            if len(self._dedup_mem_cache) > 2000:
+                cutoff = now - 900.0
+                self._dedup_mem_cache = {k: ts for k, ts in self._dedup_mem_cache.items() if ts > cutoff}
+            if event_id in self._dedup_mem_cache and (now - self._dedup_mem_cache[event_id]) < 900.0:
+                return False
+            self._dedup_mem_cache[event_id] = now
+            return True
+
+    def _get_kv(self, key: str) -> Optional[Any]:
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT value_json FROM kv_settings WHERE key = %s", (key,))
+                    row = cur.fetchone()
+                    return row[0] if row else None
+        except Exception as e:
+            logger.warning(f"Neon _get_kv({key}) erreur: {e}")
+            return None
+
+    def _set_kv(self, key: str, val: Any) -> None:
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO kv_settings (key, value_json, updated_at) VALUES (%s, %s, %s) "
+                        "ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at",
+                        (key, PgJson(val), int(time.time())),
+                    )
+        except Exception as e:
+            logger.warning(f"Neon _set_kv({key}) erreur: {e}")
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        v = self._get_kv(f"setting:{key}")
+        if isinstance(v, dict) and "value" in v:
+            return str(v["value"])
+        return str(v) if v is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self._set_kv(f"setting:{key}", {"value": value})
+
+    def get_payment_mode(self) -> str:
+        return self.get_setting("payment_mode", Config.PAYMENT_MODE)
+
+    def set_payment_mode(self, mode: str) -> None:
+        self.set_setting("payment_mode", mode.lower())
+
+    def get_admin_conversation_id(self) -> str:
+        return self.get_setting("admin_conversation_id", Config.ADMIN_CONVERSATION_ID)
+
+    def set_admin_conversation_id(self, conv_id: str) -> None:
+        if conv_id:
+            self.set_setting("admin_conversation_id", conv_id)
+
+    def get_panel_config(self, force_refresh: bool = False) -> Dict[str, Any]:
+        now = time.time()
+        if not force_refresh and self._panel_config_cache[1] and (now - self._panel_config_cache[0]) < 30.0:
+            return dict(self._panel_config_cache[1])
+        cfg = dict(DEFAULT_PANEL_CONFIG)
+        cfg["admin_whatsapp"] = normalize_dz_phone(Config.ADMIN_WHATSAPP)
+        stored = self._get_kv("panel_config")
+        if isinstance(stored, dict):
+            for k, v in stored.items():
+                if k in cfg:
+                    cfg[k] = v
+        raw_bl = cfg.get("blacklist_phones") or []
+        cfg["blacklist_phones"] = sorted({normalize_dz_phone(p) for p in raw_bl if normalize_dz_phone(p)})
+        if not cfg.get("admin_whatsapp"):
+            cfg["admin_whatsapp"] = normalize_dz_phone(Config.ADMIN_WHATSAPP)
+        if not cfg.get("github_repo"):
+            cfg["github_repo"] = Config.GITHUB_REPO
+        if not cfg.get("github_branch"):
+            cfg["github_branch"] = Config.GITHUB_BRANCH
+        merged_teachers = dict(DEFAULT_SUBJECT_TEACHERS)
+        if isinstance(cfg.get("subject_teachers"), dict):
+            merged_teachers.update(cfg["subject_teachers"])
+        cfg["subject_teachers"] = merged_teachers
+        merged_ad_kws = {k: list(v) for k, v in DEFAULT_AD_SUBJECT_KEYWORDS.items()}
+        if isinstance(cfg.get("ad_subject_keywords"), dict):
+            for k, v in cfg["ad_subject_keywords"].items():
+                if isinstance(v, list):
+                    merged_ad_kws[k] = [str(x).strip() for x in v if str(x).strip()]
+                elif isinstance(v, str):
+                    merged_ad_kws[k] = [x.strip() for x in re.split(r"[,;\n]+", v) if x.strip()]
+        cfg["ad_subject_keywords"] = merged_ad_kws
+        raw_v4 = str(cfg.get("edugen_v4_folder_id") or "").strip()
+        if not raw_v4 or raw_v4 == "145tsrw_0s3z8QoYcWTcnXH6EH0Eyv-Uo":
+            cfg["edugen_v4_folder_id"] = extract_drive_folder_id(Config.EDUGEN_V4_FOLDER_ID)
+        else:
+            cfg["edugen_v4_folder_id"] = extract_drive_folder_id(raw_v4)
+        self._panel_config_cache = (now, dict(cfg))
+        return cfg
+
+    def save_panel_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self.get_panel_config(force_refresh=False)
+        for k, v in updates.items():
+            if k in DEFAULT_PANEL_CONFIG:
+                cfg[k] = v
+        cfg["blacklist_phones"] = sorted({normalize_dz_phone(p) for p in (cfg.get("blacklist_phones") or []) if normalize_dz_phone(p)})
+        cfg["admin_whatsapp"] = normalize_dz_phone(cfg.get("admin_whatsapp") or Config.ADMIN_WHATSAPP)
+        cfg["edugen_v4_folder_id"] = extract_drive_folder_id(cfg.get("edugen_v4_folder_id") or Config.EDUGEN_V4_FOLDER_ID)
+        cfg["updated_at"] = int(time.time())
+        self._set_kv("panel_config", cfg)
+        self._panel_config_cache = (time.time(), dict(cfg))
+        return cfg
+
+    def mute_phone(self, phone: str, hours: float, human_requested: bool = False, note: str = "") -> None:
+        norm = normalize_dz_phone(phone)
+        sess = self.get_session(norm)
+        now = int(time.time())
+        sess["muted_until"] = now + int(max(0.0, hours) * 3600)
+        if human_requested:
+            sess["human_requested"] = True
+            sess["human_requested_at"] = now
+        if note:
+            sess["last_user_text"] = note[:200]
+        sess["updated_at"] = now
+        self._save_session_row(norm, sess)
+
+    def unmute_phone(self, phone: str) -> None:
+        norm = normalize_dz_phone(phone)
+        sess = self.get_session(norm)
+        sess["muted_until"] = 0
+        sess["human_requested"] = False
+        sess["updated_at"] = int(time.time())
+        self._save_session_row(norm, sess)
+
+    def _save_local_catalog(self, files: List[Dict[str, Any]]) -> None:
+        now = time.time()
+        self._all_files_cache = (now, list(files))
+        self._catalog_mem_cache.clear()
+        by_b: Dict[str, List[Dict[str, Any]]] = {}
+        for r in files:
+            by_b.setdefault(f"{r.get('cycle_id','')}__{r.get('matiere_id','')}", []).append(r)
+        for bk, fl in by_b.items():
+            self._catalog_mem_cache[bk] = (now, fl)
+
+    def clear_all_indexed_files(self, clear_qc: bool = True, clear_preview_cache: bool = True) -> Dict[str, Any]:
+        deleted: Dict[str, Any] = {"buckets": 0, "qc_reports": 0, "preview_cache": 0, "locked_previews": 0, "firestore_quota_429": False}
+        self._catalog_mem_cache.clear()
+        self._all_files_cache = (time.time(), [])
+        self._preview_url_cache.clear()
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM drive_catalog")
+                    deleted["buckets"] = cur.rowcount
+                    if clear_qc:
+                        cur.execute("DELETE FROM drive_qc_reports")
+                        deleted["qc_reports"] = cur.rowcount
+                    if clear_preview_cache:
+                        cur.execute("DELETE FROM preview_url_cache")
+                        deleted["preview_cache"] = cur.rowcount
+            self.set_setting("indexed_files_total", "0")
+        except Exception as e:
+            logger.error(f"Neon clear_all_indexed_files erreur: {e}")
+        return deleted
+
+    def upsert_indexed_files(self, records: List[Dict[str, Any]], replace_all: bool = False) -> Tuple[int, str]:
+        now = int(time.time())
+        rows = []
+        compact_all = []
+        for r in records:
+            compact = {
+                "file_id": r["file_id"], "file_name": r["file_name"], "mime_type": r.get("mime_type", ""),
+                "size_bytes": int(r.get("size_bytes") or 0), "cycle_id": r["cycle_id"],
+                "matiere_id": r["matiere_id"], "level_code": r.get("level_code", ""),
+                "macro_unit": r.get("macro_unit", ""), "micro_seq": r.get("micro_seq", ""),
+                "resource_code": r.get("resource_code", "02"), "folder_id": r.get("folder_id", ""),
+                "folder_path": r.get("folder_path", ""),
+            }
+            compact_all.append(compact)
+            rows.append((
+                compact["file_id"], compact["cycle_id"], compact["matiere_id"],
+                compact["level_code"], compact["resource_code"], compact["folder_path"],
+                PgJson(compact), now,
+            ))
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    if replace_all:
+                        cur.execute("DELETE FROM drive_catalog")
+                    if rows:
+                        pg_execute_values(
+                            cur,
+                            "INSERT INTO drive_catalog (file_id, cycle_id, matiere_id, level_code, resource_code, folder_path, payload, indexed_at) "
+                            "VALUES %s ON CONFLICT (file_id) DO UPDATE SET "
+                            "cycle_id=EXCLUDED.cycle_id, matiere_id=EXCLUDED.matiere_id, level_code=EXCLUDED.level_code, "
+                            "resource_code=EXCLUDED.resource_code, folder_path=EXCLUDED.folder_path, payload=EXCLUDED.payload, indexed_at=EXCLUDED.indexed_at",
+                            rows,
+                            page_size=250,
+                        )
+            self._all_files_cache = (0.0, [])
+            self._catalog_mem_cache.clear()
+            total = self.count_indexed_files(force_recount=True)
+            self.set_setting("indexed_files_total", str(total))
+            return len(compact_all), "neon_postgres_synced"
+        except Exception as e:
+            logger.error(f"Neon upsert_indexed_files erreur: {e}")
+            self._save_local_catalog(compact_all)
+            return len(compact_all), f"neon_error:{str(e)[:80]}"
+
+    def list_all_indexed_files(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        now = time.time()
+        if not force_refresh and self._all_files_cache[0] > 0 and (now - self._all_files_cache[0]) < 600:
+            return list(self._all_files_cache[1])
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT payload FROM drive_catalog ORDER BY matiere_id, level_code, file_id")
+                    files = [r[0] for r in cur.fetchall() if isinstance(r[0], dict)]
+            self._save_local_catalog(files)
+            return files
+        except Exception as e:
+            logger.warning(f"Neon list_all_indexed_files erreur: {e}")
+            return list(self._all_files_cache[1])
+
+    def count_indexed_files(self, force_recount: bool = False) -> int:
+        if not force_recount and self._all_files_cache[0] > 0:
+            return len(self._all_files_cache[1])
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) FROM drive_catalog")
+                    return int(cur.fetchone()[0])
+        except Exception:
+            return len(self._all_files_cache[1])
+
+    def query_indexed_files(
+        self, cycle_id: str, matiere_id: str, level_code: str,
+        resource_codes: Optional[List[str]] = None, custom_filter: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if matiere_id == "mat_all_ap":
+            target_mats = PRIMAIRE_GENERALISTE_MATIERES_BY_LEVEL.get(level_code.upper(), PRIMAIRE_GENERALISTE_MATIERES_BY_LEVEL["4AP"])
+        else:
+            target_mats = [matiere_id]
+        lvl_up = (level_code or "").upper()
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    sql = "SELECT payload FROM drive_catalog WHERE cycle_id = %s AND matiere_id = ANY(%s)"
+                    params: List[Any] = [cycle_id, target_mats]
+                    if lvl_up and not lvl_up.startswith("ALL_"):
+                        sql += " AND UPPER(level_code) = %s"
+                        params.append(lvl_up)
+                    if resource_codes:
+                        sql += " AND resource_code = ANY(%s)"
+                        params.append(list(resource_codes))
+                    cur.execute(sql, tuple(params))
+                    rows = [r[0] for r in cur.fetchall() if isinstance(r[0], dict)]
+        except Exception as e:
+            logger.warning(f"Neon query_indexed_files fallback RAM: {e}")
+            rows = [
+                r for r in self._all_files_cache[1]
+                if r.get("cycle_id") == cycle_id and r.get("matiere_id") in target_mats
+                and (not lvl_up or lvl_up.startswith("ALL_") or str(r.get("level_code", "")).upper() == lvl_up)
+                and (not resource_codes or r.get("resource_code", "02") in resource_codes)
+            ]
+
+        rows.sort(key=lambda r: (r.get("matiere_id", ""), r.get("level_code", ""), r.get("macro_unit", ""), r.get("micro_seq", ""), r.get("file_name", "")))
+        if custom_filter and rows:
+            cf_norm = custom_filter.strip().lower()
+            num_match = re.search(r"(\d+)", cf_norm)
+            filtered = []
+            for r in rows:
+                hay = f"{r.get('macro_unit','')} {r.get('micro_seq','')} {r.get('file_name','')}".lower()
+                if cf_norm in hay:
+                    filtered.append(r)
+                elif num_match:
+                    n = num_match.group(1)
+                    if any(p in hay for p in (f"projet {n}", f"p{n}", f"unit {n}", f"u{n}", f"sequence {n}", f"séquence {n}", f"s{n}", f"الوحدة {n}", f"المقطع {n}")):
+                        filtered.append(r)
+            if filtered:
+                return filtered
+        return rows
+
+    def get_all_qc_reports(self, force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT file_id, payload FROM drive_qc_reports")
+                    return {r[0]: r[1] for r in cur.fetchall() if isinstance(r[1], dict)}
+        except Exception:
+            return {}
+
+    def save_qc_report(self, file_id: str, report: Dict[str, Any]) -> None:
+        if not file_id:
+            return
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", file_id)[:180]
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO drive_qc_reports (file_id, payload, updated_at) VALUES (%s, %s, %s) "
+                        "ON CONFLICT (file_id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at",
+                        (safe_id, PgJson(report), int(time.time())),
+                    )
+        except Exception as e:
+            logger.warning(f"Neon save_qc_report erreur: {e}")
+
+    def upsert_pedagogical_resources(self, records: List[Dict[str, Any]]) -> int:
+        now = int(time.time())
+        rows = [(r["file_id"], r.get("category", "AUTRE_RESSOURCE"), PgJson(r), now) for r in records]
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM pedagogical_resources")
+                    if rows:
+                        pg_execute_values(
+                            cur,
+                            "INSERT INTO pedagogical_resources (file_id, category, payload, indexed_at) VALUES %s",
+                            rows,
+                            page_size=250,
+                        )
+            self.set_setting("indexed_pedagogical_resources_total", str(len(records)))
+        except Exception as e:
+            logger.warning(f"Neon upsert_pedagogical_resources erreur: {e}")
+        return len(records)
+
+    def list_pedagogical_resources(self) -> List[Dict[str, Any]]:
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT payload FROM pedagogical_resources LIMIT 2000")
+                    return [r[0] for r in cur.fetchall() if isinstance(r[0], dict)]
+        except Exception:
+            return []
+
+    def get_cached_preview_url(self, drive_file_id: str, max_age_days: int = Config.ZERNIO_MEDIA_TTL_DAYS) -> Optional[Tuple[str, str]]:
+        now = time.time()
+        mem = self._preview_url_cache.get(drive_file_id)
+        if mem and mem[0] > now - (max_age_days * 86400):
+            return mem[1], mem[2]
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT public_url, filename, uploaded_at FROM preview_url_cache WHERE cache_key = %s", (drive_file_id,))
+                    row = cur.fetchone()
+                    if row and int(row[2]) > int(now) - (max_age_days * 86400):
+                        self._preview_url_cache[drive_file_id] = (float(row[2]), row[0], row[1])
+                        return row[0], row[1]
+        except Exception:
+            pass
+        return None
+
+    def set_cached_preview_url(self, drive_file_id: str, public_url: str, filename: str) -> None:
+        now = int(time.time())
+        self._preview_url_cache[drive_file_id] = (float(now), public_url, filename)
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO preview_url_cache (cache_key, public_url, filename, uploaded_at) VALUES (%s, %s, %s, %s) "
+                        "ON CONFLICT (cache_key) DO UPDATE SET public_url=EXCLUDED.public_url, filename=EXCLUDED.filename, uploaded_at=EXCLUDED.uploaded_at",
+                        (drive_file_id, public_url, filename, now),
+                    )
+        except Exception:
+            pass
+
+    def get_user_sample_history(self, phone: str) -> List[str]:
+        if phone in self._sample_quota_cache:
+            return list(self._sample_quota_cache[phone])
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT sent_file_ids FROM user_sample_quotas WHERE phone = %s", (phone,))
+                    row = cur.fetchone()
+                    sent = list(row[0] or []) if row else []
+                    self._sample_quota_cache[phone] = sent
+                    return list(sent)
+        except Exception:
+            return []
+
+    def allocate_free_sample_file(
+        self, phone: str, candidate_files: List[Dict[str, Any]], max_samples: int = Config.MAX_FREE_SAMPLES_PER_USER
+    ) -> Tuple[Optional[Dict[str, Any]], int, bool]:
+        sent_ids = self.get_user_sample_history(phone)
+        if len(sent_ids) >= max_samples:
+            return None, len(sent_ids), True
+        if not candidate_files:
+            return None, len(sent_ids), False
+        real_pool = [c for c in candidate_files if not str(c.get("file_id", "")).startswith(("DEMO_", "CURR_"))] or candidate_files
+        docx_all = [
+            c for c in real_pool
+            if str(c.get("file_name", "")).lower().endswith(".docx")
+            or c.get("mime_type") in (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/vnd.google-apps.document",
+            )
+        ] or real_pool
+        docx_under_limit = [c for c in docx_all if int(c.get("size_bytes") or 0) <= 3_800_000]
+        docx_pool = docx_under_limit or docx_all
+        unseen = [c for c in docx_pool if c.get("file_id") not in sent_ids]
+        chosen = random.choice(unseen if unseen else docx_pool)
+        sent_ids.append(str(chosen.get("file_id") or ""))
+        self._sample_quota_cache[phone] = sent_ids
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO user_sample_quotas (phone, sent_file_ids, count, updated_at) VALUES (%s, %s, %s, %s) "
+                        "ON CONFLICT (phone) DO UPDATE SET sent_file_ids=EXCLUDED.sent_file_ids, count=EXCLUDED.count, updated_at=EXCLUDED.updated_at",
+                        (phone, PgJson(sent_ids), len(sent_ids), int(time.time())),
+                    )
+        except Exception as e:
+            logger.warning(f"Neon allocate_free_sample_file erreur: {e}")
+        return {"file_id": chosen["file_id"], "file_name": chosen["file_name"]}, len(sent_ids), False
+
+    def get_or_lock_preview_file(self, phone: str, lock_scope: str, candidate_files: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], int]:
+        chosen, count, _ = self.allocate_free_sample_file(phone, candidate_files)
+        return chosen, count
+
+    def _save_session_row(self, phone: str, sess: Dict[str, Any]) -> None:
+        now = int(sess.get("updated_at") or time.time())
+        clean = {k: v for k, v in sess.items() if not k.startswith("_") and k != "is_new_session"}
+        mem = dict(clean)
+        mem["_cached_at"] = now
+        self._session_mem_cache[phone] = mem
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO user_sessions (phone, state, conversation_id, updated_at, payload) VALUES (%s, %s, %s, %s, %s) "
+                        "ON CONFLICT (phone) DO UPDATE SET state=EXCLUDED.state, conversation_id=EXCLUDED.conversation_id, updated_at=EXCLUDED.updated_at, payload=EXCLUDED.payload",
+                        (phone, str(clean.get("state", "WELCOME")), str(clean.get("conversation_id", "")), now, PgJson(clean)),
+                    )
+        except Exception as e:
+            logger.warning(f"Neon _save_session_row({phone}) erreur: {e}")
+
+    def get_session(self, phone: str, conversation_id: str = "") -> Dict[str, Any]:
+        now = int(time.time())
+        cached = self._session_mem_cache.get(phone)
+        if cached and (now - int(cached.get("_cached_at", 0))) < 120:
+            if conversation_id:
+                cached["conversation_id"] = conversation_id
+            return dict(cached)
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT payload FROM user_sessions WHERE phone = %s", (phone,))
+                    row = cur.fetchone()
+                    if row and isinstance(row[0], dict):
+                        d = dict(row[0])
+                        if conversation_id:
+                            d["conversation_id"] = conversation_id
+                        d.setdefault("lang", "ar")
+                        d.setdefault("draft_item", {})
+                        d.setdefault("cart", [])
+                        d["is_new_session"] = False
+                        mem = dict(d)
+                        mem["_cached_at"] = now
+                        self._session_mem_cache[phone] = mem
+                        return d
+        except Exception as e:
+            logger.warning(f"Neon get_session({phone}) erreur: {e}")
+        sess = {
+            "phone": phone, "conversation_id": conversation_id, "state": "WELCOME",
+            "lang": "ar", "draft_item": {}, "cart": [], "email": "", "pending_order_id": 0,
+            "reminder_stage": 0, "flash_discount_active": 0, "last_user_msg_at": now,
+            "last_welcome_at": 0, "muted_until": 0, "human_requested": False,
+            "human_requested_at": 0, "last_user_text": "", "updated_at": now, "is_new_session": True,
+        }
+        self._save_session_row(phone, sess)
+        return sess
+
+    def update_session(
+        self, phone: str, state: Optional[str] = None, draft_item: Optional[Dict[str, Any]] = None,
+        cart: Optional[List[Dict[str, Any]]] = None, email: Optional[str] = None,
+        conversation_id: Optional[str] = None, pending_order_id: Optional[int] = None,
+        reset_reminder: bool = True, flash_discount_active: Optional[int] = None,
+        last_welcome_at: Optional[int] = None, last_user_text: Optional[str] = None,
+        lang: Optional[str] = None,
+    ) -> None:
+        cur = self.get_session(phone)
+        now = int(time.time())
+        updates: Dict[str, Any] = {
+            "phone": phone,
+            "conversation_id": conversation_id or cur.get("conversation_id", ""),
+            "state": state if state is not None else cur.get("state", "WELCOME"),
+            "lang": lang if lang in ("ar", "fr", "en") else cur.get("lang", "ar"),
+            "draft_item": draft_item if draft_item is not None else cur.get("draft_item", {}),
+            "cart": cart if cart is not None else cur.get("cart", []),
+            "email": email if email is not None else cur.get("email", ""),
+            "pending_order_id": pending_order_id if pending_order_id is not None else cur.get("pending_order_id", 0),
+            "reminder_stage": 0 if reset_reminder else cur.get("reminder_stage", 0),
+            "flash_discount_active": flash_discount_active if flash_discount_active is not None else cur.get("flash_discount_active", 0),
+            "last_user_msg_at": now if reset_reminder else cur.get("last_user_msg_at", now),
+            "last_welcome_at": last_welcome_at if last_welcome_at is not None else cur.get("last_welcome_at", 0),
+            "last_user_text": last_user_text[:200] if last_user_text is not None else cur.get("last_user_text", ""),
+            "muted_until": cur.get("muted_until", 0),
+            "human_requested": cur.get("human_requested", False),
+            "human_requested_at": cur.get("human_requested_at", 0),
+            "last_delivered_order_id": cur.get("last_delivered_order_id", 0),
+            "updated_at": now,
+        }
+        self._save_session_row(phone, updates)
+
+    def list_recent_sessions(self, limit: int = 40) -> List[Dict[str, Any]]:
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT payload FROM user_sessions ORDER BY updated_at DESC LIMIT %s", (limit,))
+                    return [r[0] for r in cur.fetchall() if isinstance(r[0], dict)]
+        except Exception:
+            return []
+
+    def get_sessions_due_for_relance(self, force_all: bool = False) -> List[Tuple[Dict[str, Any], int]]:
+        now = int(time.time())
+        s1_sec, s2_sec = Config.RELANCE_STAGE_1_MINUTES * 60, Config.RELANCE_STAGE_2_MINUTES * 60
+        window_24h = 23 * 3600 + 30 * 60
+        due: List[Tuple[Dict[str, Any], int]] = []
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT payload FROM user_sessions WHERE state IN ('PREVIEW_SHOWN','SELECT_SUPPLEMENTS','CART_MENU','WAIT_RECEIPT')")
+                    for (r,) in cur.fetchall():
+                        if not isinstance(r, dict):
+                            continue
+                        stage = int(r.get("reminder_stage", 0))
+                        if stage >= 2 or not r.get("conversation_id"):
+                            continue
+                        elapsed = now - int(r.get("last_user_msg_at") or r.get("updated_at") or now)
+                        if elapsed > window_24h and not force_all:
+                            continue
+                        target = min(2, stage + 1) if force_all else (1 if stage == 0 and elapsed >= s1_sec else (2 if stage == 1 and elapsed >= s2_sec else 0))
+                        if target > 0:
+                            due.append((r, target))
+        except Exception as e:
+            logger.warning(f"Neon get_sessions_due_for_relance erreur: {e}")
+        return due
+
+    def _inc_stat(self, key: str) -> None:
+        c = self._get_kv("stats_counters")
+        c = dict(c) if isinstance(c, dict) else {}
+        c[key] = int(c.get(key, 0)) + 1
+        self._set_kv("stats_counters", c)
+
+    def mark_relance_stage_sent(self, phone: str, stage: int) -> None:
+        sess = self.get_session(phone)
+        sess["reminder_stage"] = stage
+        sess["updated_at"] = int(time.time())
+        self._save_session_row(phone, sess)
+        self._inc_stat(f"relance_stage_{stage}_sent")
+
+    def get_relance_stats(self) -> Dict[str, int]:
+        c = self._get_kv("stats_counters")
+        c = c if isinstance(c, dict) else {}
+        return {
+            "relance_stage_1_sent": int(c.get("relance_stage_1_sent", 0)),
+            "relance_stage_2_sent": int(c.get("relance_stage_2_sent", 0)),
+            "orders_delivered": int(c.get("orders_delivered", 0)),
+            "support_actions_completed": int(c.get("support_actions_completed", 0)),
+            "indexed_files": self.count_indexed_files(),
+        }
+
+    def is_receipt_already_used(self, receipt_hash: str, transaction_id: str) -> bool:
+        keys = [f"hash:{receipt_hash}"]
+        if transaction_id and transaction_id != "UNKNOWN":
+            keys.append(f"tx:{transaction_id}")
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1 FROM used_receipts WHERE key = ANY(%s) LIMIT 1", (keys,))
+                    return cur.fetchone() is not None
+        except Exception:
+            return False
+
+    def register_used_receipt(self, receipt_hash: str, transaction_id: str, order_id: int, phone: str) -> None:
+        now = int(time.time())
+        meta = {"order_id": order_id, "phone": phone, "tx": transaction_id, "hash": receipt_hash}
+        keys = [f"hash:{receipt_hash}"]
+        if transaction_id and transaction_id != "UNKNOWN":
+            keys.append(f"tx:{transaction_id}")
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    for k in keys:
+                        cur.execute(
+                            "INSERT INTO used_receipts (key, payload, created_at) VALUES (%s, %s, %s) ON CONFLICT (key) DO NOTHING",
+                            (k, PgJson(meta), now),
+                        )
+        except Exception:
+            pass
+
+    def create_order(
+        self, phone: str, conversation_id: str, email: str, cart: List[Dict[str, Any]],
+        total_dzd: int, status: str, receipt_url: str, receipt_hash: str, transaction_id: str, ai_report: Dict[str, Any],
+    ) -> int:
+        now = int(time.time())
+        payload = {
+            "phone": phone, "conversation_id": conversation_id, "email": email,
+            "cart": cart, "total_dzd": total_dzd, "status": status, "receipt_url": receipt_url,
+            "receipt_hash": receipt_hash, "transaction_id": transaction_id, "ai_report": ai_report,
+            "cloned_folder_id": "", "cloned_folder_url": "", "cloned_files": [],
+            "created_at": now, "delivered_at": 0,
+        }
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO orders (phone, status, payload, created_at) VALUES (%s, %s, %s, %s) RETURNING order_id",
+                    (phone, status, PgJson(payload), now),
+                )
+                order_id = int(cur.fetchone()[0])
+                payload["order_id"] = order_id
+                cur.execute("UPDATE orders SET payload = %s WHERE order_id = %s", (PgJson(payload), order_id))
+        return order_id
+
+    def get_order(self, order_id: int) -> Optional[Dict[str, Any]]:
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT payload FROM orders WHERE order_id = %s", (order_id,))
+                    row = cur.fetchone()
+                    return dict(row[0]) if row and isinstance(row[0], dict) else None
+        except Exception:
+            return None
+
+    def get_latest_delivered_order(self, phone: str) -> Optional[Dict[str, Any]]:
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT payload FROM orders WHERE phone = %s AND status = 'DELIVERED' ORDER BY order_id DESC LIMIT 1", (phone,))
+                    row = cur.fetchone()
+                    return dict(row[0]) if row and isinstance(row[0], dict) else None
+        except Exception:
+            return None
+
+    def update_order_email(self, order_id: int, email: str) -> None:
+        order = self.get_order(order_id)
+        if not order:
+            return
+        order["email"] = email
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE orders SET payload = %s WHERE order_id = %s", (PgJson(order), order_id))
+
+    def update_order_status(
+        self, order_id: int, status: str, cloned_folder_id: str = "", cloned_folder_url: str = "",
+        cloned_files: Optional[List[Dict[str, str]]] = None, phone: str = "",
+    ) -> None:
+        order = self.get_order(order_id)
+        if not order:
+            return
+        order["status"] = status
+        if status == "DELIVERED":
+            order["delivered_at"] = int(time.time())
+        if cloned_folder_id:
+            order["cloned_folder_id"] = cloned_folder_id
+            order["cloned_folder_url"] = cloned_folder_url
+        if cloned_files is not None:
+            order["cloned_files"] = cloned_files[:300]
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE orders SET status = %s, payload = %s WHERE order_id = %s", (status, PgJson(order), order_id))
+        if status == "DELIVERED":
+            self._inc_stat("orders_delivered")
+            if phone:
+                sess = self.get_session(phone)
+                sess["last_delivered_order_id"] = order_id
+                self._save_session_row(phone, sess)
+
+    def log_support_ticket(self, phone: str, order_id: int, request_text: str, action_taken: str, files_modified: int) -> None:
+        now = int(time.time())
+        payload = {"phone": phone, "order_id": order_id, "request_text": request_text[:500], "action_taken": action_taken, "files_modified": files_modified, "created_at": now}
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("INSERT INTO support_tickets (phone, order_id, payload, created_at) VALUES (%s, %s, %s, %s)", (phone, order_id, PgJson(payload), now))
+            self._inc_stat("support_actions_completed")
+        except Exception:
+            pass
+
+
+def _create_database():
+    if Config.DATABASE_URL and PSYCOPG2_AVAILABLE:
+        logger.info("Sélection du backend base de données : Neon PostgreSQL (DATABASE_URL).")
+        return NeonPostgresDatabase(Config.DATABASE_URL)
+    if Config.DATABASE_URL and not PSYCOPG2_AVAILABLE:
+        logger.warning("DATABASE_URL défini mais psycopg2-binary non installé -> fallback Firestore.")
+    return FirestoreDatabase()
+
+
+db = _create_database()
+
 
 
 # ==============================================================================
@@ -2747,21 +3576,26 @@ class GoogleWorkspaceDeliveryAndSupportService:
 
         def _copy_one(fmeta: Dict[str, Any], path_parts: Tuple[str, ...]) -> Optional[Dict[str, str]]:
             dest_folder_id = ensure_subfolder(path_parts)
-            try:
-                copied = self._get_drive_client().files().copy(
-                    fileId=fmeta["file_id"],
-                    body={"name": fmeta["file_name"], "parents": [dest_folder_id]},
-                    fields="id, name, mimeType",
-                    supportsAllDrives=True,
-                ).execute()
-                return {
-                    "file_id": copied["id"], "file_name": copied.get("name", fmeta["file_name"]),
-                    "mime_type": copied.get("mimeType", fmeta.get("mime_type", "")),
-                    "rel_path": "/".join(p for p in path_parts if p),
-                }
-            except Exception as e:
-                logger.warning(f"[Drive Clone] Échec copie {fmeta['file_id']}: {e}")
-                return None
+            for attempt in range(3):
+                try:
+                    copied = self._get_drive_client().files().copy(
+                        fileId=fmeta["file_id"],
+                        body={"name": fmeta["file_name"], "parents": [dest_folder_id]},
+                        fields="id, name, mimeType",
+                        supportsAllDrives=True,
+                    ).execute()
+                    return {
+                        "file_id": copied["id"], "file_name": copied.get("name", fmeta["file_name"]),
+                        "mime_type": copied.get("mimeType", fmeta.get("mime_type", "")),
+                        "rel_path": "/".join(p for p in path_parts if p),
+                    }
+                except Exception as e:
+                    if attempt < 2 and any(tok in str(e).lower() for tok in ("429", "403", "ratelimit", "userratelimit", "500", "503")):
+                        time.sleep(0.8 * (2 ** attempt))
+                        continue
+                    logger.warning(f"[Drive Clone] Échec copie {fmeta['file_id']}: {e}")
+                    return None
+            return None
 
         with ThreadPoolExecutor(max_workers=Config.CLONE_WORKERS) as pool:
             for fut in as_completed([pool.submit(_copy_one, fm, pp) for fm, pp in tasks]):
@@ -3001,9 +3835,97 @@ def get_exact_titles_and_locked_preview(phone: str, item: Dict[str, Any]) -> Tup
 # ==============================================================================
 # 6. ASSISTANT IA (VENTE + VISION IMAGE/PDF + SAV API)
 # ==============================================================================
+_RUNTIME_EMOJI_RE = re.compile(
+    "(?:[🌀-🫿]|[☀-➿]|[⌀-⏿]|[⬀-⯿]|[🇦-🇿])"
+    "(?:[️‍][🌀-🫿☀-➿️]*)*"
+)
+
+
+def strip_emojis_pro(text: str) -> str:
+    cleaned = _RUNTIME_EMOJI_RE.sub("", str(text or "")).replace("️", "")
+    return re.sub(r"  +", " ", cleaned).strip()
+
+
+def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
+    if not raw_text:
+        return None
+    s = raw_text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.I)
+        s = re.sub(r"\s*```$", "", s)
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        m = re.search(r"\{[\s\S]*\}", s)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                return None
+    return None
+
+
 class SmartTeacherAIAssistant:
+    """Routeur LLM gratuit résilient : GroqCloud (primaire) -> OpenRouter openrouter/free (fallback 1) -> Gemini (fallback 2 + Vision)."""
+
     def __init__(self):
         self.gemini_client = genai.Client(api_key=Config.GEMINI_API_KEY) if (GEMINI_AVAILABLE and Config.GEMINI_API_KEY) else None
+        self.http = httpx.AsyncClient(timeout=22.0)
+
+    def _get_llm_creds(self) -> Dict[str, str]:
+        cfg = db.get_panel_config(force_refresh=False) if db.client is not None else DEFAULT_PANEL_CONFIG
+        return {
+            "groq_key": (cfg.get("groq_api_key") or Config.GROQ_API_KEY or "").strip(),
+            "groq_model": (cfg.get("groq_model") or Config.GROQ_MODEL or "llama-3.3-70b-versatile").strip(),
+            "openrouter_key": (cfg.get("openrouter_api_key") or Config.OPENROUTER_API_KEY or "").strip(),
+            "openrouter_model": (cfg.get("openrouter_model") or Config.OPENROUTER_MODEL or "openrouter/free").strip(),
+        }
+
+    def get_providers_status(self) -> Dict[str, bool]:
+        creds = self._get_llm_creds()
+        return {
+            "groq": bool(creds["groq_key"]),
+            "openrouter": bool(creds["openrouter_key"]),
+            "gemini": bool(self.gemini_client),
+        }
+
+    async def _call_openai_compat_json(
+        self, url: str, api_key: str, model: str, system_prompt: str, user_text: str, extra_headers: Optional[Dict[str, str]] = None
+    ) -> Optional[Dict[str, Any]]:
+        if not api_key:
+            return None
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        if extra_headers:
+            headers.update(extra_headers)
+        payload: Dict[str, Any] = {
+            "model": model,
+            "temperature": 0.15,
+            "max_tokens": 350,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text},
+            ],
+        }
+        # Groq supporte strictement response_format json_object; sur openrouter/free certains modèles gratuits le refusent
+        if "groq.com" in url:
+            payload["response_format"] = {"type": "json_object"}
+        try:
+            r = await self.http.post(url, headers=headers, json=payload)
+            if r.status_code >= 400:
+                logger.warning(f"LLM {url} ({model}) HTTP {r.status_code}: {r.text[:180]}")
+                return None
+            data = r.json()
+            content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            parsed = _extract_json_object(content)
+            if parsed is not None:
+                return parsed
+            if content:
+                return {"reply_ar": strip_emojis_pro(content[:240])}
+        except Exception as e:
+            logger.warning(f"Exception LLM {url} ({model}): {e}")
+        return None
 
     async def _generate_with_gemini_fallback(self, contents: List[Any]) -> Optional[str]:
         if not self.gemini_client:
@@ -3023,48 +3945,109 @@ class SmartTeacherAIAssistant:
                 logger.warning(f"Modèle Gemini '{model_name}' indisponible: {e}")
         return None
 
+    async def _generate_text_json_chain(self, system_prompt: str, user_text: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Chaîne ordonnée : 1) GroqCloud -> 2) OpenRouter -> 3) Gemini."""
+        creds = self._get_llm_creds()
+        # 1. GroqCloud (primaire, ultra-rapide)
+        if creds["groq_key"]:
+            res = await self._call_openai_compat_json(
+                "https://api.groq.com/openai/v1/chat/completions",
+                creds["groq_key"], creds["groq_model"], system_prompt, user_text,
+            )
+            if res is not None:
+                return res, f"groq:{creds['groq_model']}"
+
+        # 2. OpenRouter (fallback 1 gratuit)
+        if creds["openrouter_key"]:
+            res = await self._call_openai_compat_json(
+                "https://openrouter.ai/api/v1/chat/completions",
+                creds["openrouter_key"], creds["openrouter_model"], system_prompt, user_text,
+                extra_headers={"HTTP-Referer": "https://edugen-dz.onrender.com", "X-Title": "EduGen WhatsApp Bot"},
+            )
+            if res is not None:
+                return res, f"openrouter:{creds['openrouter_model']}"
+
+        # 3. Gemini (fallback 2)
+        raw = await self._generate_with_gemini_fallback([system_prompt, user_text])
+        parsed = _extract_json_object(raw or "")
+        if parsed is not None:
+            return parsed, f"gemini:{Config.GEMINI_MODEL}"
+        return None, "none"
+
+    async def _transcribe_audio_with_groq(self, audio_bytes: bytes, mime_type: str) -> Optional[str]:
+        creds = self._get_llm_creds()
+        if not creds["groq_key"]:
+            return None
+        ext = "ogg" if "ogg" in mime_type else ("mp3" if "mpeg" in mime_type else "wav")
+        try:
+            r = await self.http.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {creds['groq_key']}"},
+                files={"file": (f"voice.{ext}", audio_bytes, mime_type or "audio/ogg")},
+                data={"model": Config.GROQ_WHISPER_MODEL},
+            )
+            if r.status_code == 200:
+                return str(r.json().get("text") or "").strip() or None
+        except Exception as e:
+            logger.warning(f"Groq Whisper échoué: {e}")
+        return None
+
     def _build_sales_prompt(self, session: Dict[str, Any]) -> str:
         cfg_t = db.get_panel_config() if db.client is not None else DEFAULT_PANEL_CONFIG
         lang = session.get("lang", "ar")
         lang_instruction = {
-            "fr": "Réponds OBLIGATOIREMENT en FRANÇAIS naturel et concis (2 lignes max, < 220 caractères).",
-            "en": "Reply STRICTLY in natural, concise ENGLISH (max 2 lines, < 220 characters).",
-            "ar": "أجب باللغة العربية بأسلوب مهني ومختصر (سطرين فقط، أقل من 220 حرفاً).",
-        }.get(lang, "أجب بنفس لغة رسالة الأستاذ (عربية أو فرنسية أو إنجليزية) في سطرين فقط (< 220 حرفاً).")
-        t_roster = ", ".join(f"{SUBJECT_METADATA.get(k, {}).get('title', k)}: {v.get('name_fr' if lang != 'ar' else 'name_ar', '')}" for k, v in (cfg_t.get("subject_teachers") or DEFAULT_SUBJECT_TEACHERS).items())
-        return f"""Tu es l'assistant pédagogique professionnel de Madame Ilhem BOUCHERIT (n'utilise AUCUN emoji dans tes réponses) (الأستاذة إلهام بوشريط) pour les enseignants en Algérie.
+            "fr": "Réponds OBLIGATOIREMENT en FRANÇAIS professionnel et concis (2 lignes max, < 220 caractères), SANS AUCUN EMOJI.",
+            "en": "Reply STRICTLY in professional, concise ENGLISH (max 2 lines, < 220 characters), with ZERO EMOJIS.",
+            "ar": "أجب باللغة العربية بأسلوب مهني ومختصر (سطرين فقط، أقل من 220 حرفاً) وبدون أي رموز تعبيرية (إيموجي).",
+        }.get(lang, "Réponds dans la même langue que le message, sans aucun emoji, en 2 lignes max.")
+        active_ids = get_enabled_subjects(cfg_t)
+        active_names = ", ".join(get_subject_label(m, lang) for m in active_ids)
+        teachers_cfg = cfg_t.get("subject_teachers") or DEFAULT_SUBJECT_TEACHERS
+        t_roster = ", ".join(
+            f"{get_subject_label(k, lang)}: {(teachers_cfg.get(k) or {}).get('name_fr' if lang != 'ar' else 'name_ar', '')}"
+            for k in active_ids if k in teachers_cfg
+        )
+        return f"""Tu es l'assistant pédagogique professionnel de Madame Ilhem BOUCHERIT (الأستاذة إلهام بوشريط) pour les enseignants en Algérie.
         {lang_instruction}
+        Règle absolue : N'utilise JAMAIS d'emoji. Si l'enseignant n'a pas encore précisé sa matière et son année (ex: Anglais 3AS, Français 4AM), demande-les lui poliment.
+        Matières actuellement ouvertes en campagne : {active_names}.
         Équipe : {t_roster}.
-        Livraison : copie personnelle d'un dossier Google Drive (accès Éditeur) + SAV IA.
-        Tarifs : Lycée {Config.LYCEE_YEAR_DZD} DZD | Moyen {Config.COLLEGE_YEAR_DZD} DZD | Primaire toutes matières {Config.PRIMAIRE_GEN_ALL_MATIERES_YEAR_DZD} DZD (1 matière {Config.PRIMAIRE_YEAR_DZD} DZD).
+        Livraison : échantillon gratuit .docx (max {Config.MAX_FREE_SAMPLES_PER_USER} par personne), puis dossier Google Drive personnel modifiable (accès Éditeur).
+        Tarifs : Lycée {Config.LYCEE_YEAR_DZD} DZD | Moyen {Config.COLLEGE_YEAR_DZD} DZD | Primaire {Config.PRIMAIRE_YEAR_DZD} DZD.
         Paiement : BaridiMob RIP {Config.CCP_RIP} | CCP {Config.CCP_COMPTE} | {Config.CCP_TITULAIRE}.
-        État : {session.get('state')} | Sélection : {json.dumps(session.get('draft_item', {}), ensure_ascii=False)}.
-        Retourne STRICTEMENT JSON : {{"reply_ar": "...", "detected_cycle_id": null, "detected_matiere_id": null, "detected_annee_id": null, "detected_type_id": null, "wants_support": false, "needs_human_admin": false}}
+        État : {session.get('state')} | Sélection mémorisée : {json.dumps({k: v for k, v in (session.get('draft_item') or {}).items() if k in ('cycle_id','matiere_id','annee_id','level_code','price_dzd')}, ensure_ascii=False)}.
+        Historique récent (5 derniers messages) : {json.dumps((session.get('chat_history') or [])[-5:], ensure_ascii=False)}.
+        Si la matière ou le niveau est déjà dans la sélection mémorisée ou l'historique, ne les redemande JAMAIS et réponds directement dans ce contexte (ex: examens, devoirs, prix, contenu).
+        Retourne STRICTEMENT un objet JSON valide (aucun texte autour) :
+        {{"reply_ar": "...", "detected_cycle_id": null, "detected_matiere_id": null, "detected_annee_id": null, "detected_type_id": null, "wants_support": false, "needs_human_admin": false}}
         """
 
     async def answer_teacher_question_or_intent(self, user_text: str, session: Dict[str, Any]) -> Dict[str, Any]:
         lang = session.get("lang", "ar")
-        raw = await self._generate_with_gemini_fallback([self._build_sales_prompt(session), f"Message enseignant: {user_text}"])
-        if raw:
-            try:
-                return json.loads(raw)
-            except Exception:
-                pass
+        parsed, provider = await self._generate_text_json_chain(self._build_sales_prompt(session), f"Message enseignant: {user_text}")
+        if parsed:
+            parsed["reply_ar"] = strip_emojis_pro(str(parsed.get("reply_ar") or ""))
+            parsed["provider"] = provider
+            return parsed
         fallback_msg = {
-            "fr": "Bonjour ! Indiquez votre matière et votre niveau (ex: Anglais 3AS, Français 4AM) ou utilisez les boutons ci-dessous.",
-            "en": "Hello! Please tell me your subject and grade (e.g., English 3AS, French 4AM) or use the buttons below.",
-            "ar": "مرحباً أستاذ(ة)! اكتب المادة والمستوى المطلوب (مثال: إنجليزية 3 ثانوي) أو اختر من الأزرار أسفله.",
-        }.get(lang, "مرحباً أستاذ(ة)! اختر من الأزرار أسفله.")
-        return {"reply_ar": fallback_msg, "needs_human_admin": False}
+            "fr": "Indiquez votre matière et votre niveau (ex: Anglais 3AS, Français 4AM) ou utilisez les boutons ci-dessous.",
+            "en": "Please tell me your subject and grade (e.g., English 3AS, French 4AM) or use the buttons below.",
+            "ar": "اكتب المادة والمستوى المطلوب (مثال: إنجليزية 3 ثانوي) أو اختر من الأزرار أسفله.",
+        }.get(lang, "اكتب المادة والمستوى المطلوب أو اختر من الأزرار أسفله.")
+        return {"reply_ar": fallback_msg, "needs_human_admin": False, "provider": "fallback"}
 
     async def understand_voice_note(self, audio_bytes: bytes, mime_type: str, session: Dict[str, Any]) -> Dict[str, Any]:
-        raw = await self._generate_with_gemini_fallback([genai_types.Part.from_bytes(data=audio_bytes, mime_type=mime_type), self._build_sales_prompt(session) + "\nاستمع للرسالة الصوتية وأرجع JSON."])
-        if raw:
-            try:
-                return json.loads(raw)
-            except Exception:
-                pass
-        return {"reply_ar": "استلمنا رسالتك الصوتية! اضغط على الأزرار أسفله ", "needs_human_admin": False}
+        # 1. Groq Whisper -> texte -> chaîne Groq/OpenRouter
+        transcript = await self._transcribe_audio_with_groq(audio_bytes, mime_type)
+        if transcript:
+            return await self.answer_teacher_question_or_intent(transcript, session)
+        # 2. Fallback Gemini audio natif
+        raw = await self._generate_with_gemini_fallback([genai_types.Part.from_bytes(data=audio_bytes, mime_type=mime_type), self._build_sales_prompt(session) + "\nTranscris et réponds en JSON sans emoji."])
+        parsed = _extract_json_object(raw or "")
+        if parsed:
+            parsed["reply_ar"] = strip_emojis_pro(str(parsed.get("reply_ar") or ""))
+            return parsed
+        return {"reply_ar": "Message vocal bien reçu. Indiquez votre matière et votre niveau ou utilisez les boutons ci-dessous.", "needs_human_admin": False}
 
     async def verify_receipt_media(self, file_bytes: bytes, mime_type: str, expected_amount_dzd: int) -> Dict[str, Any]:
         is_pdf = mime_type == "application/pdf" or file_bytes[:4] == b"%PDF"
@@ -3108,12 +4091,10 @@ class SmartTeacherAIAssistant:
         Retourne STRICTEMENT JSON :
         {{"action": "...", "replacements": [{{"find": "...", "replace": "..."}}], "target_file_query": "", "append_text": "", "new_name": "", "new_email": "", "reply_ar": "رد قصير بالعربية (<250 حرفاً)"}}
         """
-        raw = await self._generate_with_gemini_fallback([prompt])
-        if raw:
-            try:
-                return json.loads(raw)
-            except Exception:
-                pass
+        parsed, _ = await self._generate_text_json_chain("Tu es un agent SAV JSON strict sans emoji.", prompt)
+        if parsed:
+            parsed["reply_ar"] = strip_emojis_pro(str(parsed.get("reply_ar") or ""))
+            return parsed
         return {"action": "escalate_admin", "replacements": [], "reply_ar": "تم تحويل طلبك للمشرف البيداغوجي."}
 
 
@@ -3149,15 +4130,23 @@ class ZernioWhatsAppClient:
             return None
         payload["accountId"] = self.account_id
         headers = {**self.headers, "Idempotency-Key": str(uuid.uuid4())}
-        try:
-            resp = await self.http.post(f"{self.base_url}/inbox/conversations/{conversation_id}/messages", headers=headers, json=payload)
-            if resp.status_code >= 400:
-                logger.error(f"Erreur Zernio ({resp.status_code}): {resp.text[:400]}")
+        for attempt in range(3):
+            try:
+                resp = await self.http.post(f"{self.base_url}/inbox/conversations/{conversation_id}/messages", headers=headers, json=payload)
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    await asyncio.sleep(0.7 * (2 ** attempt))
+                    continue
+                if resp.status_code >= 400:
+                    logger.error(f"Erreur Zernio ({resp.status_code}): {resp.text[:400]}")
+                    return None
+                return resp.json()
+            except Exception as e:
+                if attempt < 2:
+                    await asyncio.sleep(0.7 * (2 ** attempt))
+                    continue
+                logger.error(f"Exception Zernio: {e}")
                 return None
-            return resp.json()
-        except Exception as e:
-            logger.error(f"Exception Zernio: {e}")
-            return None
+        return None
 
     async def send_text(self, conversation_id: str, body: str) -> None:
         await self._post_message(conversation_id, {"message": body[:4096], "linkPreview": False})
@@ -3342,36 +4331,27 @@ def _prepend_ai(prefix: str, body: str) -> str:
 
 
 async def send_ask_subject_year_prompt(phone: str, conv_id: str, lang: str = "ar", ai_prefix: str = "") -> None:
-    """Première étape à l'initiation d'une conversation : demander la matière et l'année avant de dérouler le menu."""
+    """Flow de vente conversationnel : demander directement la matière et l'année souhaitées sans noyer le prospect sous un menu."""
     now = int(time.time())
     db.update_session(phone, state="ASK_SUBJECT_YEAR", draft_item={}, conversation_id=conv_id, last_welcome_at=now, lang=lang)
-    cfg = db.get_panel_config()
-    active_ids = get_enabled_subjects(cfg)
-    active_names = " / ".join(get_subject_label(m, lang) for m in active_ids[:4])
     if lang == "fr":
         body = (
-            "Bonjour, vous êtes en relation avec l'assistant de *Madame Ilhem BOUCHERIT* (packs de fiches pédagogiques Word + Google Drive modifiables).\n\n"
-            "*Quelle matière et quelle année/niveau recherchez-vous ?*\n"
-            f"_(Exemples : « Anglais 3AS », « Français 4AM », « Anglais 5AP » — Disponibles : {active_names})_\n\n"
-            "Écrivez directement votre matière et votre niveau, ou cliquez sur *« Ouvrir le menu »* :"
+            "Bonjour ! Je suis l'assistant de *Mme Ilhem Boucherit*.\n"
+            "Vous cherchez des fiches pour quelle matière et quel niveau ? (ex : Français 4AM, Anglais 3AS)"
         )
-        btns = [("act_open_menu", "Ouvrir le menu"), ("act_help_human", "Parler à Ilhem")]
+        btns = [("act_help_human", "Parler à Mme Ilhem")]
     elif lang == "en":
         body = (
-            "Hello This is *Madame Ilhem BOUCHERIT*'s assistant (editable Word + Google Drive lesson plan packs).\n\n"
-            "*Which subject and grade/year are you looking for?*\n"
-            f"_(Examples: 'English 3AS', 'French 4AM', 'English 5AP' — Available: {active_names})_\n\n"
-            "Reply with your subject and grade, or tap *'Open Menu'*:"
+            "Hi! I'm *Mme Ilhem Boucherit*'s assistant.\n"
+            "Which subject and grade are you looking for? (e.g., English 3AS, French 4AM)"
         )
-        btns = [("act_open_menu", "Open Menu"), ("act_help_human", "Talk to Ilhem")]
+        btns = [("act_help_human", "Talk to Mme Ilhem")]
     else:
         body = (
-            "مرحباً بك معك المساعد الآلي لـ *Madame Ilhem BOUCHERIT (الأستاذة إلهام بوشريط)* لحقائب المذكرات البيداغوجية القابلة للتعديل (Word + Google Drive).\n\n"
-            "*ما هي المادة والسنة الدراسية التي تبحث عنها؟*\n"
-            f"_(مثال: « إنجليزية 3 ثانوي »، « فرنسية 4 متوسط »، « إنجليزية 5 ابتدائي » — المتوفر حالياً: {active_names})_\n\n"
-            "اكتب المادة والسنة مباشرة، أو اضغط على *« فتح القائمة »* :"
+            "مرحباً! أنا مساعد *الأستاذة إلهام بوشريط*.\n"
+            "لأي مادة وأي مستوى دراسي تبحث عن المذكرات؟ (مثال : إنجليزية 3 ثانوي، فرنسية 4 متوسط)"
         )
-        btns = [("act_open_menu", "فتح القائمة"), ("act_help_human", "التحدث مع إلهام")]
+        btns = [("act_help_human", "التحدث مع إلهام")]
     await wa.send_reply_buttons(conv_id, _prepend_ai(ai_prefix, body), btns)
 
 
@@ -3634,45 +4614,60 @@ async def send_preview_and_confirm_buttons(phone: str, conv_id: str, item: Dict[
     titles, sample_file, used_count, limit_reached = get_exact_titles_and_sample_docx(phone, item)
     max_s = Config.MAX_FREE_SAMPLES_PER_USER
     total_files_count = len(titles)
-    shown_titles = titles[:7]
-    titles_block = "\n".join(f"• `{t[:52]}`" for t in shown_titles) if shown_titles else ("• _(Catalogue en cours de synchronisation Drive)_" if l == "fr" else ("• _(Drive catalog syncing)_" if l == "en" else "• _(جاري مزامنة الفهرس من Drive)_"))
     m_lbl = get_subject_label(item.get("matiere_id", ""), l)
+    lvl_code = item.get("level_code", "")
     t_cred = get_teacher_credit_line(item.get("matiere_id", ""), db.get_panel_config(), annee_id=item.get("annee_id", ""), lang=l)
 
+    # Fail gracefully : si le niveau n'a encore aucun fichier prêt, ne JAMAIS exposer d'erreur technique ni afficher le bouton Acheter
+    if total_files_count == 0:
+        if l == "fr":
+            msg = f"Le pack *{m_lbl} {lvl_code}* est actuellement en cours de mise à jour. Je peux vous mettre en relation avec *Mme Ilhem Boucherit* pour vous prévenir dès qu'il est prêt, ou vous proposer un autre niveau."
+            btns_empty = [("act_help_human", "Parler à Mme Ilhem"), ("act_new_search", "Autre niveau")]
+        elif l == "en":
+            msg = f"The *{m_lbl} {lvl_code}* pack is currently being updated. I can connect you with *Mme Ilhem Boucherit* so she notifies you as soon as it's ready, or check another grade."
+            btns_empty = [("act_help_human", "Talk to Mme Ilhem"), ("act_new_search", "Other grade")]
+        else:
+            msg = f"حقيبة *{m_lbl} {lvl_code}* قيد التحديث حالياً. يمكنني ربطك مباشرة مع *الأستاذة إلهام بوشريط* لإعلامك فور جهوزيتها أو التحقق من مستوى آخر."
+            btns_empty = [("act_help_human", "التحدث مع إلهام"), ("act_new_search", "مستوى آخر")]
+        await wa.send_reply_buttons(conv_id, _prepend_ai(ai_prefix, msg), btns_empty)
+        return
+
+    shown_titles = titles[:7]
+    titles_block = "\n".join(f"• `{t[:52]}`" for t in shown_titles)
     preview_url, preview_name = (None, "")
     if sample_file and not limit_reached:
         preview_url, preview_name = await wa.get_or_upload_preview_docx_url(sample_file["file_id"], sample_file["file_name"])
 
     if l == "fr":
-        more_line = f"\n_... et +{total_files_count - len(shown_titles)} autres fichiers dans votre dossier !_" if total_files_count > len(shown_titles) else ""
+        more_line = f"\n_... et +{total_files_count - len(shown_titles)} autres fichiers dans le dossier._" if total_files_count > len(shown_titles) else ""
         if limit_reached:
-            sample_note = f"\n*Limite atteinte ({max_s}/{max_s} échantillons gratuits par personne).* Pour recevoir l'ensemble des fichiers .docx, validez votre pack :"
+            sample_note = f"\nVous avez atteint la limite de {max_s} échantillons gratuits. Pour accéder à l'ensemble des fiches .docx :"
         elif preview_url:
-            sample_note = f"\n*Échantillon gratuit {used_count}/{max_s} (.docx) joint ci-dessus :* `{preview_name[:48]}`"
+            sample_note = f"\nVoici votre échantillon gratuit ({used_count}/{max_s}) en Word (.docx) : `{preview_name[:48]}`"
         else:
-            sample_note = f"\n_Aucun fichier .docx indexé trouvé pour {m_lbl} {item.get('level_code', '')} (lancez l'indexation EduGen v4)._"
-        body_text = _prepend_ai(ai_prefix, f"*Votre pack est prêt ({total_files_count} fichiers sur votre Drive personnel)*\n{m_lbl} — {item.get('level_code', '')}\n{t_cred}\n*Prix : {item['price_dzd']} DZD*\n\n*Extrait du contenu :*\n{titles_block}{more_line}{sample_note}")
-        btns = [("act_buy_now", f"Acheter {item['price_dzd']}DZD"[:20]), ("act_edit_supps", "Examens/Bonus"), ("act_add_cart", "Panier")]
+            sample_note = ""
+        body_text = _prepend_ai(ai_prefix, f"*Pack {m_lbl} — {lvl_code}* ({total_files_count} fichiers modifiables)\n{t_cred}\n*Tarif : {item['price_dzd']} DZD*\n\n*Aperçu du contenu :*\n{titles_block}{more_line}{sample_note}")
+        btns = [("act_buy_now", f"Commander ({item['price_dzd']} DZD)"[:20]), ("act_edit_supps", "Options Examens"), ("act_help_human", "Parler à Mme Ilhem")]
     elif l == "en":
-        more_line = f"\n_... and +{total_files_count - len(shown_titles)} more files in your folder!_" if total_files_count > len(shown_titles) else ""
+        more_line = f"\n_... and +{total_files_count - len(shown_titles)} more files in the folder._" if total_files_count > len(shown_titles) else ""
         if limit_reached:
-            sample_note = f"\n*Limit reached ({max_s}/{max_s} free samples per person).* Tap Buy Now to unlock all .docx files:"
+            sample_note = f"\nYou have reached the limit of {max_s} free samples. Order the pack below to unlock all .docx files:"
         elif preview_url:
-            sample_note = f"\n*Free sample {used_count}/{max_s} (.docx) attached above:* `{preview_name[:48]}`"
+            sample_note = f"\nHere is your free Word (.docx) sample ({used_count}/{max_s}): `{preview_name[:48]}`"
         else:
-            sample_note = f"\n_No indexed .docx found yet for {m_lbl} {item.get('level_code', '')}._"
-        body_text = _prepend_ai(ai_prefix, f"*Your pack is ready ({total_files_count} files in your personal Drive)*\n{m_lbl} — {item.get('level_code', '')}\n{t_cred}\n*Price: {item['price_dzd']} DZD*\n\n*Sample file list:*\n{titles_block}{more_line}{sample_note}")
-        btns = [("act_buy_now", f"Buy {item['price_dzd']} DZD"[:20]), ("act_edit_supps", "Exams/Extras"), ("act_add_cart", "Add to cart")]
+            sample_note = ""
+        body_text = _prepend_ai(ai_prefix, f"*{m_lbl} — {lvl_code} Pack* ({total_files_count} editable files)\n{t_cred}\n*Price: {item['price_dzd']} DZD*\n\n*Included files:*\n{titles_block}{more_line}{sample_note}")
+        btns = [("act_buy_now", f"Order ({item['price_dzd']} DZD)"[:20]), ("act_edit_supps", "Exam Add-ons"), ("act_help_human", "Talk to Mme Ilhem")]
     else:
-        more_line = f"\n_... و +{total_files_count - len(shown_titles)} ملفاً آخر داخل مجلدك الخاص!_" if total_files_count > len(shown_titles) else ""
+        more_line = f"\n_... و +{total_files_count - len(shown_titles)} ملفاً آخر داخل المجلد._" if total_files_count > len(shown_titles) else ""
         if limit_reached:
-            sample_note = f"\n*لقد وصلت للحد الأقصى ({max_s}/{max_s} عينات مجانية لكل أستاذ).* اضغط « شراء الآن » للحصول على المجلد الكامل :"
+            sample_note = f"\nلقد وصلت للحد الأقصى ({max_s} عينات مجانية). اطلب الحقيبة أدناه للحصول على جميع الملفات :"
         elif preview_url:
-            sample_note = f"\n*عينة مجانية {used_count}/{max_s} بصيغة Word (.docx) مرفقة أعلاه :* `{preview_name[:48]}`"
+            sample_note = f"\nإليك عينتك المجانية ({used_count}/{max_s}) بصيغة Word (.docx) : `{preview_name[:48]}`"
         else:
-            sample_note = f"\n_لم يتم العثور على ملف .docx مفهرس لـ {m_lbl} {item.get('level_code', '')} بعد._"
-        body_text = _prepend_ai(ai_prefix, f"*حقيبتك جاهزة ({total_files_count} ملف في نسخة Drive خاصة بك)*\n{m_lbl} — {item['annee_label']}\n{t_cred}\n*السعر : {item['price_dzd']} دج*\n\n*عينة من الفهرس :*\n{titles_block}{more_line}{sample_note}")
-        btns = [("act_buy_now", f"شراء الآن {item['price_dzd']}دج"[:20]), ("act_edit_supps", "اختبارات/إضافات"), ("act_add_cart", "أضف للسلة")]
+            sample_note = ""
+        body_text = _prepend_ai(ai_prefix, f"*حقيبة {m_lbl} — {item['annee_label']}* ({total_files_count} ملف قابل للتعديل)\n{t_cred}\n*السعر : {item['price_dzd']} دج*\n\n*نماذج من الفهرس :*\n{titles_block}{more_line}{sample_note}")
+        btns = [("act_buy_now", f"طلب الحقيبة ({item['price_dzd']} دج)"[:20]), ("act_edit_supps", "إضافة الاختبارات"), ("act_help_human", "التحدث مع إلهام")]
     await wa.send_reply_buttons(
         conv_id, body_text, btns,
         attachment_url=preview_url, attachment_type="file" if preview_url else None, attachment_name=preview_name if preview_url else None,
@@ -3992,6 +4987,123 @@ def _is_human_handoff_request(text_body: str) -> bool:
     return any(p in t for p in HUMAN_HANDOFF_PATTERNS)
 
 
+
+def _append_chat_history(history: List[Dict[str, str]], role: str, text: str, max_len: int = 6) -> List[Dict[str, str]]:
+    h = list(history or [])
+    clean = str(text or "").strip()
+    if clean:
+        h.append({"role": role, "text": clean[:240]})
+    return h[-max_len:]
+
+
+def _detect_followup_topic(text_body: str) -> Optional[str]:
+    """Détecte les questions de suivi fréquentes même avec fautes de frappe (exames, eamens, devoirs, prix, word)."""
+    t = (text_body or "").strip().lower()
+    if not t:
+        return None
+    # Examens / devoirs / compositions / contrôles / évaluations (tolérant aux fautes : exames, eamens, exmens...)
+    if re.search(r"(ex[ae]?m|eam[ae]n|devoir|compos|contr[oô]le|eval|[ée]val|sujet|test|فرض|فروض|اختبار|اختبارات|تقويم|نماذج)", t):
+        return "exams"
+    if re.search(r"(prix|tarif|combien|co[uû]t|price|how much|chhal|بكم|شحال|السعر|سعر|ثمن)", t):
+        return "price"
+    if re.search(r"(word|docx|modifi|edit|تعديل|وورد|قابل)", t):
+        return "format"
+    if re.search(r"(td|tp|atelier|rem[ée]diation|exercic|أعمال موجهة|معالجة|تمارين)", t):
+        return "td_tp"
+    if re.search(r"(flashcard|vocab|audio|vid[ée]o|youtube|بطاقات|فيديو)", t):
+        return "multimedia"
+    return None
+
+
+def _build_contextual_followup_reply(topic: str, draft: Dict[str, Any], lang: str = "ar") -> Tuple[str, List[Tuple[str, str]]]:
+    mat_id = draft.get("matiere_id", "")
+    ann_id = draft.get("annee_id", "")
+    cyc_id = draft.get("cycle_id", "cycle_moyen")
+    m_lbl = get_subject_label(mat_id, lang) if mat_id else ""
+    lvl = ann_id.replace("an_", "").upper() if ann_id else ""
+    ctx_name = f"{m_lbl} {lvl}".strip()
+    addon_p = Config.ADDON_YEAR_DZD
+    standalone_p = Config.ADDON_STANDALONE_DZD
+    year_p = get_base_price_for_selection(cyc_id, mat_id or "mat_francais", ann_id or "an_4am", "type_annee")
+
+    if topic == "exams":
+        if lang == "fr":
+            lead = f"Pour *{ctx_name}*, " if ctx_name else ""
+            txt = (
+                f"{lead}les devoirs et compositions (T1, T2 et T3 avec corrigés) sont disponibles en option à *+{addon_p} DZD* avec le pack annuel ({year_p} DZD), "
+                f"ou séparément à *{standalone_p} DZD*. Souhaitez-vous les inclure ?"
+            )
+            btns = [("toggle_supp_supp_examens_distrib", f"Ajouter (+{addon_p} DZD)"[:20]), ("act_buy_now", "Commander le pack"), ("act_help_human", "Parler à Mme Ilhem")]
+        elif lang == "en":
+            lead = f"For *{ctx_name}*, " if ctx_name else ""
+            txt = (
+                f"{lead}tests and term exams (T1, T2, T3 with answer keys) can be added for *+{addon_p} DZD* with the full-year pack ({year_p} DZD), "
+                f"or ordered separately for *{standalone_p} DZD*. Would you like to include them?"
+            )
+            btns = [("toggle_supp_supp_examens_distrib", f"Add (+{addon_p} DZD)"[:20]), ("act_buy_now", "Order pack"), ("act_help_human", "Talk to Mme Ilhem")]
+        else:
+            lead = f"بالنسبة لـ *{ctx_name}*، " if ctx_name else ""
+            txt = (
+                f"{lead}الفروض والاختبارات الفصلية (T1-T2-T3 مع التصحيح) متوفرة كإضافة بـ *+{addon_p} دج* مع الحقيبة السنوية ({year_p} دج)، "
+                f"أو بشكل مستقل بـ *{standalone_p} دج*. هل تود إضافتها؟"
+            )
+            btns = [("toggle_supp_supp_examens_distrib", f"إضافة (+{addon_p} دج)"[:20]), ("act_buy_now", "تأكيد الطلب"), ("act_help_human", "التحدث مع إلهام")]
+        return txt, btns
+
+    if topic == "price":
+        if lang == "fr":
+            lead = f"Pour *{ctx_name}*, le " if ctx_name else "Le "
+            txt = f"{lead}pack annuel complet est à *{year_p} DZD* (Word .docx modifiables sur votre Google Drive personnel). Les devoirs et examens sont en option (+{addon_p} DZD)."
+            btns = [("act_buy_now", f"Commander ({year_p} DZD)"[:20]), ("act_help_human", "Parler à Mme Ilhem")]
+        elif lang == "en":
+            lead = f"For *{ctx_name}*, the " if ctx_name else "The "
+            txt = f"{lead}full-year pack is *{year_p} DZD* (editable Word .docx in your personal Google Drive folder). Term exams can be added for +{addon_p} DZD."
+            btns = [("act_buy_now", f"Order ({year_p} DZD)"[:20]), ("act_help_human", "Talk to Mme Ilhem")]
+        else:
+            lead = f"بالنسبة لـ *{ctx_name}*، " if ctx_name else ""
+            txt = f"{lead}سعر الحقيبة السنوية الكاملة هو *{year_p} دج* (ملفات Word قابلة للتعديل في مجلد Google Drive خاص بك)، ويمكن إضافة الفروض والاختبارات بـ +{addon_p} دج."
+            btns = [("act_buy_now", f"شراء ({year_p} دج)"[:20]), ("act_help_human", "التحدث مع إلهام")]
+        return txt, btns
+
+    if topic == "format":
+        if lang == "fr":
+            txt = "Toutes les fiches sont livrées en format *Word (.docx)* 100 % modifiable dans votre propre dossier Google Drive (vous pouvez changer votre nom, établissement, date et exercices librement)."
+            btns = [("act_buy_now", "Commander"), ("act_help_human", "Parler à Mme Ilhem")]
+        elif lang == "en":
+            txt = "All lesson plans are delivered in 100% editable *Word (.docx)* format in your own Google Drive folder so you can customize your name, school, and activities freely."
+            btns = [("act_buy_now", "Order"), ("act_help_human", "Talk to Mme Ilhem")]
+        else:
+            txt = "جميع المذكرات تُسلّم بصيغة *Word (.docx)* قابلة للتعديل 100% داخل مجلد Google Drive خاص بك لتعديل اسمك ومؤسستك بحرية تامة."
+            btns = [("act_buy_now", "تأكيد الطلب"), ("act_help_human", "التحدث مع إلهام")]
+        return txt, btns
+
+    if topic == "td_tp":
+        if lang == "fr":
+            lead = f"Pour *{ctx_name}*, " if ctx_name else ""
+            txt = f"{lead}les séances TD/TP, situations d'intégration et fiches de remédiation sont disponibles en option (+{addon_p} DZD avec le pack annuel)."
+            btns = [("toggle_supp_supp_td_tp_integration", f"Ajouter (+{addon_p} DZD)"[:20]), ("act_buy_now", "Commander")]
+        elif lang == "en":
+            lead = f"For *{ctx_name}*, " if ctx_name else ""
+            txt = f"{lead}remediation worksheets, integration tasks, and TD/TP sessions are available as an add-on (+{addon_p} DZD with the full-year pack)."
+            btns = [("toggle_supp_supp_td_tp_integration", f"Add (+{addon_p} DZD)"[:20]), ("act_buy_now", "Order")]
+        else:
+            lead = f"بالنسبة لـ *{ctx_name}*، " if ctx_name else ""
+            txt = f"{lead}حصص الأعمال الموجهة (TD/TP) ووضعيات الإدماج والمعالجة متوفرة كإضافة (+{addon_p} دج مع الحقيبة السنوية)."
+            btns = [("toggle_supp_supp_td_tp_integration", f"إضافة (+{addon_p} دج)"[:20]), ("act_buy_now", "تأكيد الطلب")]
+        return txt, btns
+
+    # multimedia / flashcards
+    if lang == "fr":
+        txt = f"Les flashcards à découper, fiches de vocabulaire et ressources multimédias sont disponibles en option (+{addon_p} DZD avec le pack annuel)."
+        btns = [("toggle_supp_supp_videos_pptx", f"Ajouter (+{addon_p} DZD)"[:20]), ("act_buy_now", "Commander")]
+    elif lang == "en":
+        txt = f"Printable flashcards, vocabulary sheets, and multimedia links are available as an add-on (+{addon_p} DZD with the full-year pack)."
+        btns = [("toggle_supp_supp_videos_pptx", f"Add (+{addon_p} DZD)"[:20]), ("act_buy_now", "Order")]
+    else:
+        txt = f"بطاقات المفردات (Flashcards) والوسائط التعليمية متوفرة كإضافة (+{addon_p} دج مع الحقيبة السنوية)."
+        btns = [("toggle_supp_supp_videos_pptx", f"إضافة (+{addon_p} دج)"[:20]), ("act_buy_now", "تأكيد الطلب")]
+    return txt, btns
+
 def _wants_sample_request(text_body: str) -> bool:
     t = (text_body or "").strip().lower()
     if not t:
@@ -4298,11 +5410,16 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         if det_ann:
             new_draft["annee_id"] = det_ann
 
-        # Si uniquement l'année/niveau est donné (ex: "3AS"), demander/dérouler les matières actives pour ce cycle
+        # Si uniquement l'année/niveau est donné (ex: "3AS") -> demander simplement la matière souhaitée
         if not det_mat and det_cyc:
-            db.update_session(phone, state="SELECT_MATIERE", draft_item=new_draft, conversation_id=conv_id, last_welcome_at=now, lang=user_lang)
-            lvl_banner = f"{det_ann.replace('an_', '').upper()}"if det_ann else get_cycle_label(det_cyc, user_lang)
-            await send_matiere_menu(conv_id, det_cyc, ai_prefix=lvl_banner, lang=user_lang)
+            db.update_session(phone, state="ASK_SUBJECT_YEAR", draft_item=new_draft, conversation_id=conv_id, last_welcome_at=now, lang=user_lang)
+            lvl_txt = det_ann.replace("an_", "").upper() if det_ann else get_cycle_label(det_cyc, user_lang)
+            ask_mat = {
+                "fr": f"Très bien pour *{lvl_txt}*. *Pour quelle matière* souhaitez-vous recevoir votre échantillon gratuit (.docx) ?",
+                "en": f"Great, noted *{lvl_txt}*. *Which subject* would you like to receive a free sample (.docx) for?",
+                "ar": f"ممتاز، تم تسجيل *{lvl_txt}*. *ما هي المادة* التي ترغب في استلام عينة مجانية (.docx) لها؟",
+            }.get(user_lang)
+            await wa.send_text(conv_id, ask_mat)
             return
 
         mat_label = get_subject_label(det_mat, user_lang)
@@ -4323,20 +5440,13 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
             db.update_session(phone, state="SELECT_ANNEE", draft_item=new_draft, conversation_id=conv_id, last_welcome_at=now, lang=user_lang)
             await send_annee_menu(conv_id, det_cyc, det_mat, ai_prefix=banner, lang=user_lang)
             return
-        db.update_session(phone, state="SELECT_CYCLE", draft_item=new_draft, conversation_id=conv_id, last_welcome_at=now, lang=user_lang)
-        ask_cycle_txt = {
-            "fr": f"Bonjour \n{banner}\n\n*Choisissez maintenant votre cycle / niveau :*",
-            "en": f"Hello \n{banner}\n\n*Now choose your school cycle / grade:*",
-            "ar": f"مرحباً بك معك *Madame Ilhem BOUCHERIT*.\n{banner}\n\n*اختر الطور التعليمي للبدء فوراً :*",
+        db.update_session(phone, state="ASK_SUBJECT_YEAR", draft_item=new_draft, conversation_id=conv_id, last_welcome_at=now, lang=user_lang)
+        ask_year_txt = {
+            "fr": f"{banner}\n\n*Pour quelle année / niveau* souhaitez-vous recevoir votre échantillon gratuit (.docx) ?\n_(Exemples : 3AP, 4AP, 5AP, 1AM à 4AM, 1AS à 3AS)_",
+            "en": f"{banner}\n\n*Which grade / year* would you like to receive a free sample (.docx) for?\n_(Examples: 3AP–5AP, 1AM–4AM, 1AS–3AS)_",
+            "ar": f"{banner}\n\n*لأي سنة أو مستوى دراسي* ترغب في استلام عينة مجانية (.docx)؟\n_(مثال : 4 ابتدائي، 4 متوسط، 3 ثانوي)_",
         }.get(user_lang)
-        await wa.send_reply_buttons(
-            conv_id, ask_cycle_txt,
-            [
-                ("cycle_primaire", get_cycle_label("cycle_primaire", user_lang)[:20]),
-                ("cycle_moyen", get_cycle_label("cycle_moyen", user_lang)[:20]),
-                ("cycle_lycee", get_cycle_label("cycle_lycee", user_lang)[:20]),
-            ],
-        )
+        await wa.send_text(conv_id, ask_year_txt)
         return
 
     # ---------- B. PARCOURS ENSEIGNANT & SAV ----------
@@ -4543,16 +5653,53 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         return
 
     if text_body and not clicked_id:
+        # 1. Enregistrer le message dans l'historique court (5 derniers tours)
+        hist = _append_chat_history(draft.get("_chat_history") or [], "user", text_body)
+        draft["_chat_history"] = hist
+        session["chat_history"] = hist
+
+        # 2. Questions de suivi contextuelles (exames, eamens, devoirs, compositions, prix, word...) en gardant matière/niveau mémorisés
+        f_topic = _detect_followup_topic(text_body)
+        if f_topic:
+            draft["_fail_count"] = 0
+            f_txt, f_btns = _build_contextual_followup_reply(f_topic, draft, lang=user_lang)
+            draft["_chat_history"] = _append_chat_history(hist, "assistant", f_txt)
+            db.update_session(phone, draft_item=draft, conversation_id=conv_id, lang=user_lang)
+            await wa.send_reply_buttons(conv_id, f_txt, f_btns)
+            return
+
         faq_hit = match_instant_faq(text_body, cfg)
         if faq_hit:
+            draft["_fail_count"] = 0
+            draft["_chat_history"] = _append_chat_history(hist, "assistant", faq_hit)
+            db.update_session(phone, draft_item=draft, conversation_id=conv_id, lang=user_lang)
             await wa.send_text(conv_id, faq_hit)
             return
+
         if not cfg.get("ai_assistant_enabled", True):
             return
         ai_res = await ai_assistant.answer_teacher_question_or_intent(text_body, session)
         if ai_res.get("wants_support"):
             await handle_support_message(phone, conv_id, text_body)
             return
+        # Escalade automatique après 2 échecs de compréhension consécutifs (zéro boucle infinie)
+        if ai_res.get("provider") == "fallback":
+            fails = int(draft.get("_fail_count", 0)) + 1
+            draft["_fail_count"] = fails
+            db.update_session(phone, draft_item=draft, conversation_id=conv_id, lang=user_lang)
+            if fails >= 2:
+                esc_txt = {
+                    "fr": "Je préfère ne pas vous faire perdre de temps. Je peux vous mettre directement en relation avec *Mme Ilhem Boucherit* pour répondre précisément à votre demande.",
+                    "en": "Let me save you time — I can connect you directly with *Mme Ilhem Boucherit* to answer your exact question.",
+                    "ar": "حتى لا أضيع وقتك، يمكنني ربطك مباشرة مع *الأستاذة إلهام بوشريط* للإجابة بدقة على طلبك.",
+                }.get(user_lang)
+                esc_btn = {"fr": "Parler à Mme Ilhem", "en": "Talk to Mme Ilhem"}.get(user_lang, "التحدث مع إلهام")
+                await wa.send_reply_buttons(conv_id, esc_txt, [("act_help_human", esc_btn)])
+                return
+        else:
+            draft["_fail_count"] = 0
+            draft["_chat_history"] = _append_chat_history(hist, "assistant", str(ai_res.get("reply_ar") or ""))
+            db.update_session(phone, draft_item=draft, conversation_id=conv_id, lang=user_lang)
         await _handle_ai_response_and_route(phone, conv_id, session, ai_res, cfg)
         return
 
@@ -4702,8 +5849,10 @@ async def health_check():
     return {
         "status": "healthy",
         "version": "5.0.0-edugen-engine-sans-api",
+        "db_backend": getattr(db, "backend_name", "firestore"),
         "firestore_connected": db.client is not None,
         "zernio_configured": bool(Config.ZERNIO_API_KEY and Config.ZERNIO_ACCOUNT_ID),
+        "llm_providers": ai_assistant.get_providers_status(),
         "clone_parent_folder_configured": bool(Config.CLIENT_CLONES_PARENT_FOLDER_ID),
         "stats": db.get_relance_stats() if db.client is not None else {},
     }
@@ -5152,6 +6301,23 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
+        <h2>Moteur IA Gratuit (GroqCloud -&gt; OpenRouter -&gt; Gemini) <span id="llm_status_badge" class="badge b-blue" style="margin-left:auto">...</span></h2>
+        <label>GROQ_API_KEY (Primaire — console.groq.com)</label>
+        <input type="password" id="groq_api_key" placeholder="gsk_... (ou variable Render GROQ_API_KEY)">
+        <label>Modèle Groq</label>
+        <input type="text" id="groq_model" value="llama-3.3-70b-versatile">
+        <label>OPENROUTER_API_KEY (Fallback — openrouter.ai)</label>
+        <input type="password" id="openrouter_api_key" placeholder="sk-or-v1-... (ou variable Render OPENROUTER_API_KEY)">
+        <label>Modèle OpenRouter</label>
+        <input type="text" id="openrouter_model" value="openrouter/free">
+        <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+          <button class="btn btn-primary btn-sm" onclick="saveLlmConfig()">Enregistrer Clés IA</button>
+          <button class="btn btn-blue btn-sm" onclick="testLlmChain()">Tester Groq -&gt; OpenRouter</button>
+        </div>
+        <div id="llm_test_out" style="margin-top:8px;font-size:12.5px;color:#cbd5e1"></div>
+      </div>
+
+      <div class="card">
         <h2>Derniers Commits GitHub</h2>
         <button class="btn btn-sec btn-sm"onclick="loadCommits()"style="margin-bottom:10px">Charger l'historique</button>
         <div id="commits_box" style="font-size:13px;color:#94a3b8">Cliquez sur « Charger l'historique » pour voir les commits récents.</div>
@@ -5350,7 +6516,8 @@ async function loadAll(){
   CURRENT_SESSIONS=d.sessions||[];
   const upMin=Math.floor((d.uptime_sec||0)/60);
   const ub=document.getElementById('uptime_badge');
-  ub.textContent=(d.firestore_quota_paused?'Cache local (Firestore 429) · ':'Actif · ')+upMin+'min · '+(d.stats?.indexed_files||0)+'fiches';
+  const dbTag=d.db_backend==='neon_postgres'?'Neon Postgres · ':(d.firestore_quota_paused?'Cache local (Firestore 429) · ':'Firestore · ');
+  ub.textContent=dbTag+upMin+' min · '+(d.stats?.indexed_files||0)+' fiches';
   ub.className='badge '+(d.firestore_quota_paused?'b-warn':'b-on');
   document.getElementById('bot_enabled').checked=!!c.bot_enabled;
   document.getElementById('trigger_mode').value=c.trigger_mode||'keywords_only';
@@ -5377,6 +6544,15 @@ async function loadAll(){
     gtb.textContent=c.github_token_configured?'Token GitHub configuré':'Token non configuré';
     gtb.className='badge '+(c.github_token_configured?'b-on':'b-warn');
   }
+  document.getElementById('groq_model').value=c.groq_model||'llama-3.3-70b-versatile';
+  document.getElementById('openrouter_model').value=c.openrouter_model||'openrouter/free';
+  const lp=c.llm_providers||{};
+  const lb=document.getElementById('llm_status_badge');
+  if(lb){
+    const active=[lp.groq?'Groq':null, lp.openrouter?'OpenRouter':null, lp.gemini?'Gemini':null].filter(Boolean);
+    lb.textContent=active.length?('Actif : '+active.join(' -> ')):'Aucune clé IA';
+    lb.className='badge '+(active.length?'b-on':'b-warn');
+  }
   document.getElementById('ocr_run_folder_id').value=c.ocr_run_folder_id||'10wQlbjF3lsZLTQ0vhoy26Wf6PvQe7KwH';
   document.getElementById('edugen_v4_folder_id').value=c.edugen_v4_folder_id||'1qM3BjqmeVW-AJTVzoAheDWTnziN2hA3N';
   SUBJECT_META_MAP=d.subject_meta||{};
@@ -5391,6 +6567,38 @@ async function loadAll(){
   renderFaqs();
   renderCallbacks();
   renderSessions();
+}
+
+async function saveLlmConfig(){
+  const payload={
+    groq_model: document.getElementById('groq_model').value.trim()||'llama-3.3-70b-versatile',
+    openrouter_model: document.getElementById('openrouter_model').value.trim()||'openrouter/free',
+  };
+  const gk=document.getElementById('groq_api_key').value.trim();
+  const ok=document.getElementById('openrouter_api_key').value.trim();
+  if(gk) payload.groq_api_key=gk;
+  if(ok) payload.openrouter_api_key=ok;
+  const r=await fetch('/admin/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const d=await r.json().catch(()=>({}));
+  if(r.ok){
+    document.getElementById('groq_api_key').value='';
+    document.getElementById('openrouter_api_key').value='';
+    const lp=d.config?.llm_providers||{};
+    const active=[lp.groq?'Groq':null, lp.openrouter?'OpenRouter':null, lp.gemini?'Gemini':null].filter(Boolean);
+    const lb=document.getElementById('llm_status_badge');
+    if(lb){ lb.textContent=active.length?('Actif : '+active.join(' -> ')):'Aucune clé IA'; lb.className='badge '+(active.length?'b-on':'b-warn'); }
+    toast('Configuration IA Groq / OpenRouter enregistrée.');
+  } else { toast('Erreur sauvegarde IA : '+(d.detail||r.status), true); }
+}
+
+async function testLlmChain(){
+  const out=document.getElementById('llm_test_out');
+  out.textContent='Test en cours (Groq -> OpenRouter -> Gemini)...';
+  const r=await fetch('/admin/api/llm/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:'Bonjour, comment recevoir les fiches de français 4AM ?'})});
+  const d=await r.json().catch(()=>({}));
+  if(r.ok){
+    out.innerHTML='<b>Fournisseur :</b> <code>'+esc(d.provider)+'</code><br><b>Réponse :</b> '+esc(d.reply);
+  } else { out.textContent='Erreur test LLM'; }
 }
 
 async function saveGithubConfig(){
@@ -5861,8 +7069,12 @@ async def admin_api_state(request: Request, edugen_admin: Optional[str] = Cookie
     safe_cfg = dict(cfg)
     safe_cfg["github_token"] = ""
     safe_cfg["github_token_configured"] = bool(cfg.get("github_token") or Config.GITHUB_TOKEN)
+    safe_cfg["groq_api_key"] = ""
+    safe_cfg["openrouter_api_key"] = ""
+    safe_cfg["llm_providers"] = ai_assistant.get_providers_status()
     return {
         "config": safe_cfg,
+        "db_backend": getattr(db, "backend_name", "firestore"),
         "firestore_quota_paused": db._is_firestore_paused(),
         "uptime_sec": int(time.time() - SERVER_STARTED_AT),
         "last_ping_at": int(LAST_PING_AT),
@@ -5912,13 +7124,28 @@ async def admin_api_save_config(request: Request, edugen_admin: Optional[str] = 
     body = await request.json()
     if "payment_mode" in body and str(body["payment_mode"]).lower() in ("auto", "hybrid"):
         db.set_payment_mode(str(body["payment_mode"]).lower())
-    if "github_token" in body and not str(body["github_token"]).strip():
-        body.pop("github_token", None)
+    for secret_k in ("github_token", "groq_api_key", "openrouter_api_key"):
+        if secret_k in body and not str(body[secret_k]).strip():
+            body.pop(secret_k, None)
     saved = db.save_panel_config(body)
     safe_saved = dict(saved)
     safe_saved["github_token_configured"] = bool(saved.get("github_token") or Config.GITHUB_TOKEN)
     safe_saved["github_token"] = ""
+    safe_saved["groq_api_key"] = ""
+    safe_saved["openrouter_api_key"] = ""
+    safe_saved["llm_providers"] = ai_assistant.get_providers_status()
     return {"status": "ok", "config": safe_saved}
+
+
+@app.post("/admin/api/llm/test")
+async def admin_api_llm_test(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    q = str(body.get("text") or "Bonjour, quels sont vos tarifs pour l'anglais 3AS ?").strip()
+    lang = detect_user_language(q, fallback="fr")
+    res = await ai_assistant.answer_teacher_question_or_intent(q, {"state": "WELCOME", "lang": lang, "draft_item": {}})
+    return {"status": "ok", "provider": res.get("provider", "none"), "lang": lang, "reply": res.get("reply_ar", ""), "providers": ai_assistant.get_providers_status()}
 
 
 @app.post("/admin/api/session-action")
@@ -6287,13 +7514,13 @@ async def admin_api_simulate(request: Request, edugen_admin: Optional[str] = Coo
         if det_ann:
             draft["annee_id"] = det_ann
         if not det_mat and det_cyc:
-            active_mats = get_active_subjects_for_cycle(det_cyc, cfg)
+            lvl_txt = det_ann.replace("an_", "").upper() if det_ann else get_cycle_label(det_cyc, user_lang)
             rep = {
-                "fr": f"Niveau {det_ann.replace('an_','').upper()} — Choisissez la matière :",
-                "en": f"Level {det_ann.replace('an_','').upper()} — Choose your subject:",
-                "ar": f"المستوى {det_ann.replace('an_','').upper()} — اختر المادة :",
+                "fr": f"Très bien pour {lvl_txt}. Pour quelle matière souhaitez-vous un échantillon gratuit (.docx) ?",
+                "en": f"Noted {lvl_txt}. Which subject would you like a free sample (.docx) for?",
+                "ar": f"ممتاز، تم تسجيل {lvl_txt}. ما هي المادة التي ترغب في استلام عينة مجانية (.docx) لها؟",
             }.get(user_lang)
-            return {"silent": False, "next_state": "SELECT_MATIERE", "draft_item": draft, "reply": rep, "buttons": [{"id": m, "title": get_subject_label(m, user_lang)[:20]} for m in active_mats[:3]]}
+            return {"silent": False, "next_state": "ASK_SUBJECT_YEAR", "draft_item": draft, "reply": rep, "buttons": []}
         t_line = get_teacher_credit_line(det_mat, cfg, annee_id=det_ann or "", lang=user_lang)
         m_lbl = get_subject_label(det_mat, user_lang)
         if det_cyc and det_ann:
@@ -6308,29 +7535,22 @@ async def admin_api_simulate(request: Request, edugen_admin: Optional[str] = Coo
             return {"silent": False, "next_state": "SELECT_ANNEE", "draft_item": draft, "reply": rep, "buttons": [{"id": a["id"], "title": a["level_code"]} for a in ANNEES_PAR_CYCLE.get(det_cyc, [])[:3]]}
         if not clicked_id:
             rep = {
-                "fr": f"Matière détectée : {m_lbl}\n{t_line}\nChoisissez le cycle :",
-                "en": f"Detected subject: {m_lbl}\n{t_line}\nChoose the cycle:",
-                "ar": f"تم التعرف تلقائياً على مادتك : {m_lbl}\n{t_line}\nاختر الطور التعليمي :",
+                "fr": f"Matière notée : {m_lbl}\n{t_line}\nPour quelle année / niveau souhaitez-vous votre échantillon gratuit (.docx) ? (ex: 4AM, 3AS)",
+                "en": f"Subject noted: {m_lbl}\n{t_line}\nWhich grade / year would you like a free sample (.docx) for? (e.g. 4AM, 3AS)",
+                "ar": f"تم تسجيل المادة : {m_lbl}\n{t_line}\nلأي سنة دراسية ترغب في استلام عينة مجانية (.docx)؟ (مثال : 4 متوسط، 3 ثانوي)",
             }.get(user_lang)
-            return {
-                "silent": False, "next_state": "SELECT_CYCLE", "draft_item": draft, "reply": rep,
-                "buttons": [
-                    {"id": "cycle_primaire", "title": get_cycle_label("cycle_primaire", user_lang)},
-                    {"id": "cycle_moyen", "title": get_cycle_label("cycle_moyen", user_lang)},
-                    {"id": "cycle_lycee", "title": get_cycle_label("cycle_lycee", user_lang)},
-                ],
-            }
+            return {"silent": False, "next_state": "ASK_SUBJECT_YEAR", "draft_item": draft, "reply": rep, "buttons": []}
 
-    if is_greeting or (state == "WELCOME" and not clicked_id):
-        active_names = " / ".join(get_subject_label(m, user_lang) for m in get_enabled_subjects(cfg)[:4])
+    if is_greeting:
+        draft["_fail_count"] = 0
         rep = {
-            "fr": f"Bonjour, vous êtes en relation avec l'assistant de Madame Ilhem BOUCHERIT.\nQuelle matière et quelle année recherchez-vous ? (Ex: Anglais 3AS, Français 4AM — Disponibles : {active_names})",
-            "en": f"Hello This is Madame Ilhem BOUCHERIT's assistant.\nWhich subject and grade are you looking for? (Ex: English 3AS, French 4AM — Available: {active_names})",
-            "ar": f"مرحباً بك معك المساعد الآلي لـ Madame Ilhem BOUCHERIT.\nما هي المادة والسنة الدراسية التي تبحث عنها؟ (مثال: إنجليزية 3 ثانوي — المتوفر: {active_names})",
+            "fr": "Bonjour ! Je suis l'assistant de Mme Ilhem Boucherit. Vous cherchez des fiches pour quelle matière et quel niveau ? (ex : Français 4AM, Anglais 3AS)",
+            "en": "Hi! I'm Mme Ilhem Boucherit's assistant. Which subject and grade are you looking for? (e.g., English 3AS, French 4AM)",
+            "ar": "مرحباً! أنا مساعد الأستاذة إلهام بوشريط. لأي مادة وأي مستوى دراسي تبحث عن المذكرات؟ (مثال : إنجليزية 3 ثانوي، فرنسية 4 متوسط)",
         }.get(user_lang)
-        b_menu = {"fr": "Ouvrir le menu", "en": "Open Menu"}.get(user_lang, "فتح القائمة")
-        b_hum = {"fr": "Parler à Ilhem", "en": "Talk to Ilhem"}.get(user_lang, "التحدث مع إلهام")
-        return {"silent": False, "next_state": "ASK_SUBJECT_YEAR", "draft_item": draft, "reply": rep, "buttons": [{"id": "act_open_menu", "title": b_menu}, {"id": "act_help_human", "title": b_hum}]}
+        draft["_chat_history"] = _append_chat_history(draft.get("_chat_history") or [], "assistant", rep)
+        b_hum = {"fr": "Parler à Mme Ilhem", "en": "Talk to Mme Ilhem"}.get(user_lang, "التحدث مع إلهام")
+        return {"silent": False, "next_state": "ASK_SUBJECT_YEAR", "draft_item": draft, "reply": rep, "buttons": [{"id": "act_help_human", "title": b_hum}]}
 
     if clicked_id in CYCLES:
         draft["cycle_id"] = clicked_id
@@ -6397,37 +7617,46 @@ async def admin_api_simulate(request: Request, edugen_admin: Optional[str] = Coo
         max_s = Config.MAX_FREE_SAMPLES_PER_USER
         m_lbl = get_subject_label(mat_id, user_lang)
         t_line = get_teacher_credit_line(mat_id, cfg, annee_id=ann_id, lang=user_lang)
-        shown = "\n".join(f"• {t[:55]}" for t in titles[:5]) if titles else ("• (Index Drive vide pour ce niveau — lancez l'indexation EduGen v4)" if user_lang == "fr" else "• (No indexed files yet for this level)")
+        next_draft = {**draft, **item, "_fail_count": 0}
+
+        # Fail gracefully : 0 fichier disponible -> message humain naturel, AUCUN tag debug, AUCUN bouton Acheter
+        if len(titles) == 0:
+            rep = {
+                "fr": f"Le pack {m_lbl} {item['level_code']} est en cours de mise à jour. Je peux vous mettre en relation avec Mme Ilhem Boucherit pour vous prévenir dès qu'il est prêt, ou vérifier un autre niveau.",
+                "en": f"The {m_lbl} {item['level_code']} pack is currently being updated. I can connect you with Mme Ilhem Boucherit or check another grade.",
+                "ar": f"حقيبة {m_lbl} {item['level_code']} قيد التحديث حالياً. يمكنني ربطك مع الأستاذة إلهام بوشريط أو اختيار مستوى آخر.",
+            }.get(user_lang)
+            next_draft["_chat_history"] = _append_chat_history(draft.get("_chat_history") or [], "assistant", rep)
+            b_hum = {"fr": "Parler à Mme Ilhem", "en": "Talk to Mme Ilhem"}.get(user_lang, "التحدث مع إلهام")
+            return {"silent": False, "next_state": "PREVIEW_SHOWN", "draft_item": next_draft, "reply": rep, "buttons": [{"id": "act_help_human", "title": b_hum}]}
+
+        shown = "\n".join(f"• {t[:55]}" for t in titles[:5])
         if limit_reached:
             s_line = {
-                "fr": f"Limite atteinte ({max_s}/{max_s} échantillons gratuits .docx par personne).",
-                "en": f"Limit reached ({max_s}/{max_s} free .docx samples per person).",
-                "ar": f"وصلت للحد الأقصى ({max_s}/{max_s} عينات مجانية .docx لكل أستاذ).",
+                "fr": f"Vous avez atteint la limite de {max_s} échantillons gratuits. Vous pouvez commander le pack complet ci-dessous :",
+                "en": f"You have reached the limit of {max_s} free samples. You can order the full pack below:",
+                "ar": f"لقد وصلت للحد الأقصى ({max_s} عينات مجانية). يمكنك طلب الحقيبة الكاملة أدناه :",
             }.get(user_lang)
         elif sample_file:
             s_line = {
-                "fr": f"Échantillon gratuit {used_count}/{max_s} (.docx) envoyé depuis Drive : {sample_file['file_name']}",
-                "en": f"Free sample {used_count}/{max_s} (.docx) sent from Drive: {sample_file['file_name']}",
-                "ar": f"عينة مجانية {used_count}/{max_s} (.docx) مرسلة من Drive : {sample_file['file_name']}",
+                "fr": f"Voici votre échantillon gratuit ({used_count}/{max_s}) en Word (.docx) : {sample_file['file_name']}",
+                "en": f"Here is your free Word (.docx) sample ({used_count}/{max_s}): {sample_file['file_name']}",
+                "ar": f"إليك عينتك المجانية ({used_count}/{max_s}) بصيغة Word (.docx) : {sample_file['file_name']}",
             }.get(user_lang)
         else:
-            s_line = {
-                "fr": f"Aucun fichier .docx trouvé dans l'index Drive pour {m_lbl} {item['level_code']}.",
-                "en": f"No .docx file found in Drive index for {m_lbl} {item['level_code']}.",
-                "ar": f"لا يوجد ملف .docx مفهرس لـ {m_lbl} {item['level_code']} بعد.",
-            }.get(user_lang)
+            s_line = ""
         rep = {
-            "fr": f"Pack {m_lbl} — {item['level_code']} ({len(titles)} fichiers)\n{t_line}\nPrix : {item['price_dzd']} DZD\n\n{s_line}\n\nExtrait :\n{shown}",
-            "en": f"Pack {m_lbl} — {item['level_code']} ({len(titles)} files)\n{t_line}\nPrice: {item['price_dzd']} DZD\n\n{s_line}\n\nFile list:\n{shown}",
-            "ar": f"حقيبة {m_lbl} — {item['level_code']} ({len(titles)} ملف)\n{t_line}\nالسعر : {item['price_dzd']} دج\n\n{s_line}\n\nالفهرس :\n{shown}",
+            "fr": f"Pack {m_lbl} — {item['level_code']} ({len(titles)} fichiers modifiables)\n{t_line}\nTarif : {item['price_dzd']} DZD\n\n{s_line}\n\nAperçu du contenu :\n{shown}",
+            "en": f"{m_lbl} — {item['level_code']} Pack ({len(titles)} editable files)\n{t_line}\nPrice: {item['price_dzd']} DZD\n\n{s_line}\n\nIncluded files:\n{shown}",
+            "ar": f"حقيبة {m_lbl} — {item['level_code']} ({len(titles)} ملف قابل للتعديل)\n{t_line}\nالسعر : {item['price_dzd']} دج\n\n{s_line}\n\nالفهرس :\n{shown}",
         }.get(user_lang)
-        b_buy = {"fr": f"Acheter {item['price_dzd']}DZD", "en": f"Buy {item['price_dzd']}DZD"}.get(user_lang, f"شراء {item['price_dzd']}دج")
+        next_draft["_chat_history"] = _append_chat_history(draft.get("_chat_history") or [], "assistant", rep)
+        b_buy = {"fr": f"Commander ({item['price_dzd']} DZD)", "en": f"Order ({item['price_dzd']} DZD)"}.get(user_lang, f"طلب ({item['price_dzd']} دج)")
         b_smp = {"fr": "Autre échantillon", "en": "Another sample"}.get(user_lang, "عينة أخرى")
-        next_draft = {**draft, **item}
         btns = [{"id": "act_buy_now", "title": b_buy[:20]}]
         if not limit_reached:
             btns.append({"id": "act_another_sample", "title": b_smp[:20]})
-        btns.append({"id": "act_open_menu", "title": {"fr": "Menu", "en": "Menu"}.get(user_lang, "القائمة")})
+        btns.append({"id": "act_help_human", "title": {"fr": "Parler à Mme Ilhem", "en": "Talk to Mme Ilhem"}.get(user_lang, "التحدث مع إلهام")})
         return {"silent": False, "next_state": "PREVIEW_SHOWN", "draft_item": next_draft, "reply": rep, "buttons": btns}
 
     if clicked_id == "act_buy_now":
@@ -6450,15 +7679,60 @@ async def admin_api_simulate(request: Request, edugen_admin: Optional[str] = Coo
             "buttons": [{"id": a["id"], "title": a["level_code"]} for a in ANNEES_PAR_CYCLE.get(cyc, [])[:3]],
         }
 
-    # Fallback multilingue (ne jamais renvoyer d'arabe si l'utilisateur parle FR/EN)
-    active_names = " / ".join(get_subject_label(m, user_lang) for m in get_enabled_subjects(cfg)[:4])
+    # Mémoriser le message utilisateur dans l'historique court (5 derniers tours)
+    if text_body:
+        draft["_chat_history"] = _append_chat_history(draft.get("_chat_history") or [], "user", text_body)
+
+    # 1. Questions de suivi contextuelles (exames, eamens, devoirs, compositions, prix, word) en conservant matière + niveau
+    f_topic = _detect_followup_topic(text_body) if (text_body and not clicked_id) else None
+    if f_topic:
+        draft["_fail_count"] = 0
+        f_txt, f_btns = _build_contextual_followup_reply(f_topic, draft, lang=user_lang)
+        draft["_chat_history"] = _append_chat_history(draft.get("_chat_history") or [], "assistant", f_txt)
+        return {"silent": False, "next_state": state, "draft_item": draft, "reply": f_txt, "buttons": [{"id": bid, "title": bt} for bid, bt in f_btns]}
+
+    # 2. Appel LLM avec historique 5 messages (Groq -> OpenRouter -> Gemini) SANS jamais afficher de tag [fallback] / [provider]
+    if text_body and not clicked_id and cfg.get("ai_assistant_enabled", True):
+        st_prov = ai_assistant.get_providers_status()
+        if st_prov["groq"] or st_prov["openrouter"] or st_prov["gemini"]:
+            ai_res = await ai_assistant.answer_teacher_question_or_intent(
+                text_body, {"state": state, "lang": user_lang, "draft_item": draft, "chat_history": draft.get("_chat_history") or []}
+            )
+            if ai_res.get("reply_ar") and ai_res.get("provider") != "fallback":
+                draft["_fail_count"] = 0
+                rep_clean = strip_emojis_pro(ai_res["reply_ar"])
+                draft["_chat_history"] = _append_chat_history(draft.get("_chat_history") or [], "assistant", rep_clean)
+                b_hum = {"fr": "Parler à Mme Ilhem", "en": "Talk to Mme Ilhem"}.get(user_lang, "التحدث مع إلهام")
+                return {"silent": False, "next_state": state, "draft_item": draft, "reply": rep_clean, "buttons": [{"id": "act_help_human", "title": b_hum}]}
+
+    # 3. Escalade humaine après 2 échecs consécutifs (fini l'effet mur !)
+    fails = int(draft.get("_fail_count", 0)) + 1
+    draft["_fail_count"] = fails
+    b_hum = {"fr": "Parler à Mme Ilhem", "en": "Talk to Mme Ilhem"}.get(user_lang, "التحدث مع إلهام")
+    if fails >= 2:
+        esc = {
+            "fr": "Je préfère ne pas vous faire perdre de temps. Cliquez ci-dessous pour parler directement avec Mme Ilhem Boucherit, elle vous répondra personnellement.",
+            "en": "Let me save you time — tap below to talk directly with Mme Ilhem Boucherit, she will help you personally.",
+            "ar": "حتى لا أضيع وقتك، اضغط أدناه للتحدث مباشرة مع الأستاذة إلهام بوشريط وسترد عليك شخصياً.",
+        }.get(user_lang)
+        return {"silent": False, "next_state": state, "draft_item": draft, "reply": esc, "buttons": [{"id": "act_help_human", "title": b_hum}]}
+
+    # 4. Premier fallback contextuel : si matière+niveau déjà connus, ne JAMAIS les redemander
+    if draft.get("matiere_id") and draft.get("annee_id"):
+        ctx = f"{get_subject_label(draft['matiere_id'], user_lang)} {draft['annee_id'].replace('an_','').upper()}"
+        fb = {
+            "fr": f"Je note votre question concernant {ctx}. Voulez-vous des précisions sur les examens, les tarifs, ou parler directement à Mme Ilhem Boucherit ?",
+            "en": f"I see your question about {ctx}. Would you like details on exams, pricing, or to speak with Mme Ilhem Boucherit?",
+            "ar": f"بخصوص {ctx}، هل تود معرفة تفاصيل الاختبارات أو الأسعار، أم التحدث مباشرة مع الأستاذة إلهام بوشريط؟",
+        }.get(user_lang)
+        return {"silent": False, "next_state": state, "draft_item": draft, "reply": fb, "buttons": [{"id": "act_help_human", "title": b_hum}]}
+
     fb = {
-        "fr": f"Indiquez votre matière et votre niveau (ex: Français 4AM, Anglais 3AS — Disponibles : {active_names}) ou ouvrez le menu :",
-        "en": f"Please enter your subject and grade (e.g. English 3AS, French 4AM — Available: {active_names}) or open the menu:",
-        "ar": f"اكتب المادة والسنة الدراسية (مثال: إنجليزية 3 ثانوي — المتوفر: {active_names}) أو افتح القائمة :",
+        "fr": "Bonjour ! Je suis l'assistant de Mme Ilhem Boucherit. Vous cherchez des fiches pour quelle matière et quel niveau ? (ex : Français 4AM, Anglais 3AS)",
+        "en": "Hi! I'm Mme Ilhem Boucherit's assistant. Which subject and grade are you looking for? (e.g., English 3AS, French 4AM)",
+        "ar": "مرحباً! أنا مساعد الأستاذة إلهام بوشريط. لأي مادة وأي مستوى دراسي تبحث عن المذكرات؟ (مثال : إنجليزية 3 ثانوي)",
     }.get(user_lang)
-    b_menu = {"fr": "Ouvrir le menu", "en": "Open Menu"}.get(user_lang, "فتح القائمة")
-    return {"silent": False, "next_state": "ASK_SUBJECT_YEAR", "draft_item": draft, "reply": fb, "buttons": [{"id": "act_open_menu", "title": b_menu}]}
+    return {"silent": False, "next_state": "ASK_SUBJECT_YEAR", "draft_item": draft, "reply": fb, "buttons": [{"id": "act_help_human", "title": b_hum}]}
 
 
 @app.post("/admin/api/code/validate")
