@@ -195,11 +195,11 @@ class Config:
 
     # --- Google Credentials & IA (Chaîne gratuite : GroqCloud -> OpenRouter -> Gemini) ---
     GOOGLE_SERVICE_ACCOUNT_JSON: str = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
-    GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
-    GROQ_MODEL: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-    GROQ_WHISPER_MODEL: str = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
-    OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "")
-    OPENROUTER_MODEL: str = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+    GROQ_API_KEY: str = (os.getenv("GROQ_API_KEY") or os.getenv("GROQ_KEY") or "").strip().strip('"').strip("'")
+    GROQ_MODEL: str = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
+    GROQ_WHISPER_MODEL: str = (os.getenv("GROQ_WHISPER_MODEL") or "whisper-large-v3-turbo").strip()
+    OPENROUTER_API_KEY: str = (os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENROUTER_KEY") or "").strip().strip('"').strip("'")
+    OPENROUTER_MODEL: str = (os.getenv("OPENROUTER_MODEL") or "openrouter/free").strip()
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     GEMINI_FALLBACK_MODELS: List[str] = [
@@ -3876,11 +3876,13 @@ class SmartTeacherAIAssistant:
 
     def _get_llm_creds(self) -> Dict[str, str]:
         cfg = db.get_panel_config(force_refresh=False) if db.client is not None else DEFAULT_PANEL_CONFIG
+        gk = str(cfg.get("groq_api_key") or Config.GROQ_API_KEY or os.getenv("GROQ_API_KEY") or os.getenv("GROQ_KEY") or "").strip().strip('"').strip("'")
+        ok = str(cfg.get("openrouter_api_key") or Config.OPENROUTER_API_KEY or os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENROUTER_KEY") or "").strip().strip('"').strip("'")
         return {
-            "groq_key": (cfg.get("groq_api_key") or Config.GROQ_API_KEY or "").strip(),
-            "groq_model": (cfg.get("groq_model") or Config.GROQ_MODEL or "llama-3.3-70b-versatile").strip(),
-            "openrouter_key": (cfg.get("openrouter_api_key") or Config.OPENROUTER_API_KEY or "").strip(),
-            "openrouter_model": (cfg.get("openrouter_model") or Config.OPENROUTER_MODEL or "openrouter/free").strip(),
+            "groq_key": gk,
+            "groq_model": str(cfg.get("groq_model") or Config.GROQ_MODEL or "llama-3.3-70b-versatile").strip(),
+            "openrouter_key": ok,
+            "openrouter_model": str(cfg.get("openrouter_model") or Config.OPENROUTER_MODEL or "openrouter/free").strip(),
         }
 
     def get_providers_status(self) -> Dict[str, bool]:
@@ -3892,39 +3894,60 @@ class SmartTeacherAIAssistant:
         }
 
     async def _call_openai_compat_json(
-        self, url: str, api_key: str, model: str, system_prompt: str, user_text: str, extra_headers: Optional[Dict[str, str]] = None
+        self, url: str, api_key: str, model: str, system_prompt: str, user_text: str,
+        extra_headers: Optional[Dict[str, str]] = None, diag_out: Optional[Dict[str, Any]] = None, diag_key: str = ""
     ) -> Optional[Dict[str, Any]]:
         if not api_key:
+            if diag_out is not None and diag_key:
+                diag_out[diag_key] = {"configured": False, "error": "Clé API absente"}
             return None
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         if extra_headers:
             headers.update(extra_headers)
-        payload: Dict[str, Any] = {
+        base_payload: Dict[str, Any] = {
             "model": model,
             "temperature": 0.15,
-            "max_tokens": 350,
+            "max_tokens": 1000,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_text},
             ],
         }
-        # Groq supporte strictement response_format json_object; sur openrouter/free certains modèles gratuits le refusent
+        attempts = [({**base_payload, "response_format": {"type": "json_object"}} if "groq.com" in url else base_payload)]
         if "groq.com" in url:
-            payload["response_format"] = {"type": "json_object"}
-        try:
-            r = await self.http.post(url, headers=headers, json=payload)
-            if r.status_code >= 400:
-                logger.warning(f"LLM {url} ({model}) HTTP {r.status_code}: {r.text[:180]}")
-                return None
-            data = r.json()
-            content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-            parsed = _extract_json_object(content)
-            if parsed is not None:
-                return parsed
-            if content:
-                return {"reply_ar": strip_emojis_pro(content[:240])}
-        except Exception as e:
-            logger.warning(f"Exception LLM {url} ({model}): {e}")
+            attempts.append(base_payload)  # Retry automatique sans json_object si Groq renvoie 400 json_validate_failed
+
+        last_err = ""
+        for idx, payload in enumerate(attempts):
+            try:
+                r = await self.http.post(url, headers=headers, json=payload)
+                if r.status_code >= 400:
+                    last_err = f"HTTP {r.status_code}: {r.text[:180]}"
+                    logger.warning(f"LLM {url} ({model}) {last_err}")
+                    if r.status_code == 400 and idx == 0 and len(attempts) > 1:
+                        continue
+                    break
+                data = r.json()
+                msg_obj = ((data.get("choices") or [{}])[0].get("message") or {})
+                content = str(msg_obj.get("content") or "").strip()
+                if not content and msg_obj.get("reasoning"):
+                    content = str(msg_obj.get("reasoning") or "").strip()
+                parsed = _extract_json_object(content)
+                if parsed is not None:
+                    if diag_out is not None and diag_key:
+                        diag_out[diag_key] = {"configured": True, "ok": True, "model": model}
+                    return parsed
+                if content:
+                    if diag_out is not None and diag_key:
+                        diag_out[diag_key] = {"configured": True, "ok": True, "model": model}
+                    return {"reply_ar": strip_emojis_pro(content[:260])}
+                last_err = "Réponse vide du modèle"
+            except Exception as e:
+                last_err = str(e)[:180]
+                logger.warning(f"Exception LLM {url} ({model}): {last_err}")
+                break
+        if diag_out is not None and diag_key:
+            diag_out[diag_key] = {"configured": True, "ok": False, "model": model, "error": last_err or "Échec inconnu"}
         return None
 
     async def _generate_with_gemini_fallback(self, contents: List[Any]) -> Optional[str]:
@@ -3945,17 +3968,24 @@ class SmartTeacherAIAssistant:
                 logger.warning(f"Modèle Gemini '{model_name}' indisponible: {e}")
         return None
 
-    async def _generate_text_json_chain(self, system_prompt: str, user_text: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    async def _generate_text_json_chain(
+        self, system_prompt: str, user_text: str, diag_out: Optional[Dict[str, Any]] = None
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
         """Chaîne ordonnée : 1) GroqCloud -> 2) OpenRouter -> 3) Gemini."""
         creds = self._get_llm_creds()
-        # 1. GroqCloud (primaire, ultra-rapide)
+        # 1. GroqCloud (primaire + fallback rapide llama-3.1-8b-instant si modèle principal saturé)
         if creds["groq_key"]:
-            res = await self._call_openai_compat_json(
-                "https://api.groq.com/openai/v1/chat/completions",
-                creds["groq_key"], creds["groq_model"], system_prompt, user_text,
-            )
-            if res is not None:
-                return res, f"groq:{creds['groq_model']}"
+            groq_models = list(dict.fromkeys([creds["groq_model"], "llama-3.1-8b-instant"]))
+            for gm in groq_models:
+                res = await self._call_openai_compat_json(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    creds["groq_key"], gm, system_prompt, user_text,
+                    diag_out=diag_out, diag_key="groq",
+                )
+                if res is not None:
+                    return res, f"groq:{gm}"
+        elif diag_out is not None:
+            diag_out["groq"] = {"configured": False, "error": "GROQ_API_KEY non définie"}
 
         # 2. OpenRouter (fallback 1 gratuit)
         if creds["openrouter_key"]:
@@ -3963,15 +3993,25 @@ class SmartTeacherAIAssistant:
                 "https://openrouter.ai/api/v1/chat/completions",
                 creds["openrouter_key"], creds["openrouter_model"], system_prompt, user_text,
                 extra_headers={"HTTP-Referer": "https://edugen-dz.onrender.com", "X-Title": "EduGen WhatsApp Bot"},
+                diag_out=diag_out, diag_key="openrouter",
             )
             if res is not None:
                 return res, f"openrouter:{creds['openrouter_model']}"
+        elif diag_out is not None:
+            diag_out["openrouter"] = {"configured": False, "error": "OPENROUTER_API_KEY non définie"}
 
         # 3. Gemini (fallback 2)
-        raw = await self._generate_with_gemini_fallback([system_prompt, user_text])
-        parsed = _extract_json_object(raw or "")
-        if parsed is not None:
-            return parsed, f"gemini:{Config.GEMINI_MODEL}"
+        if self.gemini_client:
+            raw = await self._generate_with_gemini_fallback([system_prompt, user_text])
+            parsed = _extract_json_object(raw or "")
+            if parsed is not None:
+                if diag_out is not None:
+                    diag_out["gemini"] = {"configured": True, "ok": True, "model": Config.GEMINI_MODEL}
+                return parsed, f"gemini:{Config.GEMINI_MODEL}"
+            if diag_out is not None:
+                diag_out["gemini"] = {"configured": True, "ok": False, "error": "Échec appel Gemini"}
+        elif diag_out is not None:
+            diag_out["gemini"] = {"configured": False, "error": "GEMINI_API_KEY non définie"}
         return None, "none"
 
     async def _transcribe_audio_with_groq(self, audio_bytes: bytes, mime_type: str) -> Optional[str]:
@@ -6597,7 +6637,11 @@ async function testLlmChain(){
   const r=await fetch('/admin/api/llm/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:'Bonjour, comment recevoir les fiches de français 4AM ?'})});
   const d=await r.json().catch(()=>({}));
   if(r.ok){
-    out.innerHTML='<b>Fournisseur :</b> <code>'+esc(d.provider)+'</code><br><b>Réponse :</b> '+esc(d.reply);
+    const diagLines=Object.entries(d.diagnostics||{}).map(([k,v])=>{
+      const st=v.ok?'OK ('+(v.model||'')+')':(v.configured?('ERREUR: '+(v.error||'')):'Non configuré ('+(v.error||'')+')');
+      return '<div>• <b>'+esc(k)+'</b> : <code>'+esc(st)+'</code></div>';
+    }).join('');
+    out.innerHTML='<b>Fournisseur :</b> <code>'+esc(d.provider)+'</code><br><b>Réponse :</b> '+esc(d.reply)+(diagLines?'<div style="margin-top:6px;font-size:11.5px;color:#94a3b8">'+diagLines+'</div>':'');
   } else { out.textContent='Erreur test LLM'; }
 }
 
@@ -7144,8 +7188,20 @@ async def admin_api_llm_test(request: Request, edugen_admin: Optional[str] = Coo
     body = await request.json()
     q = str(body.get("text") or "Bonjour, quels sont vos tarifs pour l'anglais 3AS ?").strip()
     lang = detect_user_language(q, fallback="fr")
-    res = await ai_assistant.answer_teacher_question_or_intent(q, {"state": "WELCOME", "lang": lang, "draft_item": {}})
-    return {"status": "ok", "provider": res.get("provider", "none"), "lang": lang, "reply": res.get("reply_ar", ""), "providers": ai_assistant.get_providers_status()}
+    diag: Dict[str, Any] = {}
+    sess = {"state": "WELCOME", "lang": lang, "draft_item": {}}
+    parsed, provider = await ai_assistant._generate_text_json_chain(
+        ai_assistant._build_sales_prompt(sess), f"Message enseignant: {q}", diag_out=diag
+    )
+    reply = strip_emojis_pro(str((parsed or {}).get("reply_ar") or "")) if parsed else "Aucun fournisseur n'a répondu (voir diagnostic ci-dessous)."
+    return {
+        "status": "ok",
+        "provider": provider,
+        "lang": lang,
+        "reply": reply,
+        "providers": ai_assistant.get_providers_status(),
+        "diagnostics": diag,
+    }
 
 
 @app.post("/admin/api/session-action")
