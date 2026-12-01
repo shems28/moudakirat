@@ -192,8 +192,10 @@ class Config:
 
     # --- Relance 2 étapes & Remises ---
     MULTI_PACK_DISCOUNT_PCT: int = int(os.getenv("MULTI_PACK_DISCOUNT_PCT", "15"))
-    RELANCE_STAGE_1_MINUTES: int = int(os.getenv("RELANCE_STAGE_1_MINUTES", "30"))
-    RELANCE_STAGE_2_MINUTES: int = int(os.getenv("RELANCE_STAGE_2_MINUTES", "1080"))
+    RELANCE_STAGE_1_MINUTES: int = int(os.getenv("RELANCE_STAGE_1_MINUTES", "120"))   # Wave 1: 2h (Rule 03/05)
+    RELANCE_STAGE_2_MINUTES: int = int(os.getenv("RELANCE_STAGE_2_MINUTES", "960"))   # Wave 2: 16h / 20:30 DZ (Rule 03/05)
+    PERSONAL_CONTACT_DENYLIST: str = os.getenv("PERSONAL_CONTACT_DENYLIST", "")
+    SOCIAL_PROOF_FOLDER_ID: str = os.getenv("SOCIAL_PROOF_FOLDER_ID", "")
     RELANCE_FLASH_DISCOUNT_PCT: int = int(os.getenv("RELANCE_FLASH_DISCOUNT_PCT", "10"))
 
     # --- Google Credentials & IA (Chaîne gratuite : GroqCloud -> OpenRouter -> Gemini) ---
@@ -211,11 +213,13 @@ class Config:
         "gemini-2.0-flash",
     ]
 
-    # --- Email SMTP (Optionnel) ---
+    # --- Email SMTP & Livraison ZIP ---
     SMTP_HOST: str = os.getenv("SMTP_HOST", "smtp.gmail.com")
     SMTP_PORT: int = int(os.getenv("SMTP_PORT", "465"))
     SMTP_USER: str = os.getenv("SMTP_USER", "")
     SMTP_PASSWORD: str = os.getenv("SMTP_PASSWORD", "")
+    SMTP_FROM: str = os.getenv("SMTP_FROM", "")
+    EMAIL_MAX_ZIP_MB: int = int(os.getenv("EMAIL_MAX_ZIP_MB", "20"))
     SENDER_NAME: str = os.getenv("SENDER_NAME", "حقيبة الأستاذ الجزائرية - مذكرات بيداغوجية")
 
 
@@ -987,46 +991,166 @@ def get_annees_localized(cycle_id: str, matiere_id: str = "", lang: str = "ar") 
     return out
 
 
+_META_DEFAULT_CTA_PATTERNS = (
+    "puis-je en savoir plus",
+    "je souhaite obtenir plus d'informations",
+    "je veux plus d'informations",
+    "can i get more info",
+    "can i know more",
+    "more information about this",
+)
+
+def _is_meta_default_cta(text: str) -> bool:
+    """Rule 02: Détecte l'accroche française par défaut de Meta CTWA pour ne pas verrouiller la langue."""
+    low = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if not low:
+        return False
+    return any(p in low for p in _META_DEFAULT_CTA_PATTERNS)
+
+
 def detect_user_language(text: str, fallback: str = "ar") -> str:
-    """Détecte la langue du message utilisateur : 'ar', 'fr' ou 'en' (0 ms, sans IA)."""
+    """Rule 02: Verrouille la langue sur le dernier message substantiel ('en' strict, 'ar' script arabe, 'fr' français/darija latine)."""
     t = (text or "").strip()
     if not t:
         return fallback if fallback in ("ar", "fr", "en") else "ar"
-    # 1. Présence de caractères arabes -> arabe
-    if re.search(r"[؀-ۿ]", t):
+    if re.search(r"[\u0600-\u06FF]", t):
         return "ar"
     low = t.lower()
-    # 2. Darija en lettres latines -> arabe
-    darija_tokens = ("salam", "slm", "salem", "assalam", "chhal", "bghit", "kifach", "sahit", "baraka", "labas", "win", "kayan")
-    if any(re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", low) for w in darija_tokens):
-        return "ar"
 
+    en_words = (
+        "hello", "hi", "hey", "good morning", "good afternoon", "good evening", "please", "thanks", "thank",
+        "how much", "price", "want", "need", "looking", "lesson", "lessons", "plan", "plans", "sheet", "sheets",
+        "subject", "year", "grade", "level", "levels", "english", "french", "high school", "middle school",
+        "primary", "secondary", "speak", "talk", "human", "buy", "pay", "yes", "interested", "do you", "have you",
+        "for", "with", "what", "which", "can", "could", "would", "files", "folder", "sample", "preview",
+        "exam", "exams", "test", "tests", "worksheet", "worksheets", "teacher", "send", "available",
+        "included", "include", "after delivery", "trust", "curriculum", "progression", "progressions",
+    )
     fr_words = (
         "bonjour", "bonsoir", "salut", "coucou", "bjr", "bsr", "merci", "svp", "je", "vous", "veux", "voudrais",
-        "fiche", "fiches", "matiere", "matière", "annee", "année", "niveau", "tarif", "prix", "combien",
+        "fiche", "fiches", "matiere", "matière", "annee", "année", "niveau", "niveaux", "tarif", "prix", "combien",
         "francais", "français", "anglais", "secondaire", "moyen", "primaire", "lycee", "lycée", "college", "collège",
-        "parler", "directement", "acheter", "payer", "comment", "oui", "non", "pack", "dossier", "menu", "bonjour",
+        "parler", "directement", "acheter", "payer", "comment", "oui", "non", "dossier", "menu",
         "pour", "avec", "sans", "dans", "tout", "tous", "interessé", "intéressé", "intéressée", "interesse",
+        "devoir", "devoirs", "composition", "compositions", "examen", "examens", "cahier",
     )
-    en_words = (
-        "hello", "hi", "hey", "morning", "afternoon", "evening", "please", "thanks", "thank", "how much",
-        "price", "want", "need", "looking", "lesson", "lessons", "plan", "plans", "sheet", "sheets",
-        "subject", "year", "grade", "level", "english", "french", "high school", "middle school",
-        "primary", "secondary", "speak", "talk", "human", "buy", "pay", "yes", "no", "interested",
-        "for", "with", "what", "which", "can", "could", "would", "files", "folder", "sample", "preview",
-    )
-    fr_score = sum(1 for w in fr_words if re.search(rf"(?<![a-zàâçéèêëîïôûùüÿ]){re.escape(w)}(?![a-zàâçéèêëîïôûùüÿ])", low))
+    darija_latin_tokens = ("salam", "slm", "salem", "assalam", "chhal", "bghit", "kifach", "sahit", "baraka", "labas", "win", "kayan", "3andi", "andi")
+
     en_score = sum(1 for w in en_words if re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", low))
+    fr_score = sum(1 for w in fr_words if re.search(rf"(?<![a-zàâçéèêëîïôûùüÿ]){re.escape(w)}(?![a-zàâçéèêëîïôûùüÿ])", low))
+    darija_hits = sum(1 for w in darija_latin_tokens if re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", low))
+
     if re.search(r"[éèêëàâîïôùûç]", low):
         fr_score += 2
-
-    if fr_score > en_score and fr_score > 0:
+    if darija_hits > 0 and en_score == 0:
         return "fr"
     if en_score > fr_score and en_score > 0:
         return "en"
-    if fr_score > 0 and fr_score == en_score:
+    if fr_score > en_score and fr_score > 0:
+        return "fr"
+    if en_score > 0 and en_score == fr_score:
+        if any(re.search(rf"(?<![a-z]){w}(?![a-z])", low) for w in ("english", "hello", "hi", "please", "how much", "exams", "lesson", "teacher")):
+            return "en"
         return "fr"
     return fallback if fallback in ("ar", "fr", "en") else "ar"
+
+
+_DISPLAY_NAME_BANNED = {
+    "allah", "alhamdulillah", "bismillah", "subhanallah", "inshallah", "mashallah", "elhamdoulilah",
+    "prof", "professeur", "teacher", "admin", "user", "shop", "store", "boutique", "dz", "algerie", "algeria",
+    "mama", "baba", "sad",
+    "ماما", "بابا", "حزينة", "الرحمن", "الله", "الحمد", "بسم", "سبحان", "ربي", "يارب", "أستاذ", "استاذ", "أستاذة", "استاذة",
+}
+
+_AD_HEADLINE_LANG_FALLBACK = {
+    "made-for-you lesson plans": "en",
+    "مذكرات اللغة الفرنسية": "fr",
+    "fiches pédagogiques de français": "fr",
+    "مذكرات اللغة الألمانية": "ar",
+}
+
+def _detect_lang_from_ad_headline(referral_text: str) -> Optional[str]:
+    low = (referral_text or "").strip().lower()
+    if not low:
+        return None
+    for k, v in _AD_HEADLINE_LANG_FALLBACK.items():
+        if k in low:
+            return v
+    return None
+
+def strip_pii_for_training(text: str) -> str:
+    """Supprime RIP (20 chiffres) et emails avant envoi au LLM d'apprentissage."""
+    s = re.sub(r"\b00799999\d{12}\b", "[RIP_REDACTED]", str(text or ""))
+    s = re.sub(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b", "[EMAIL_REDACTED]", s)
+    return s
+
+def sanitize_whatsapp_display_name(raw_name: str, lang: str = "fr") -> str:
+    """Rule 08: N'injecte le prénom WhatsApp que s'il s'agit d'un vrai prénom alphabétique propre (2-15 chars, 0 emoji/slogan)."""
+    default_lbl = {"fr": "Oustadh(a)", "en": "Teacher", "ar": "أستاذ(ة)"}.get(lang, "Oustadh(a)")
+    if not raw_name:
+        return default_lbl
+    cleaned = strip_emojis_pro(str(raw_name)).strip()
+    if not cleaned or len(cleaned) < 2 or len(cleaned) > 15:
+        return default_lbl
+    if not re.fullmatch(r"[A-Za-zÀ-ÖØ-öø-ÿ\u0621-\u064A-]+", cleaned):
+        return default_lbl
+    if cleaned.lower() in _DISPLAY_NAME_BANNED:
+        return default_lbl
+    return cleaned
+
+
+def _is_algeria_evening_prep_window(now_ts: Optional[int] = None) -> bool:
+    """Rule 05: Fenêtre de préparation scolaire du soir (Samedi–Mardi, 20:00–22:59 heure d'Algérie UTC+1)."""
+    ts = now_ts if now_ts is not None else int(time.time())
+    dt = datetime.fromtimestamp(ts + 3600, tz=timezone.utc)
+    return dt.weekday() in (5, 6, 0, 1) and 20 <= dt.hour <= 22
+
+
+def _is_algeria_peak_closing_window(now_ts: Optional[int] = None) -> bool:
+    """Rule 06: Créneau pic closing lycée (19:30–23:00 heure d'Algérie UTC+1)."""
+    ts = now_ts if now_ts is not None else int(time.time())
+    dt = datetime.fromtimestamp(ts + 3600, tz=timezone.utc)
+    mins = dt.hour * 60 + dt.minute
+    return (19 * 60 + 30) <= mins <= (23 * 60)
+
+
+def _should_offer_pay_after_delivery(text_body: str, draft: Dict[str, Any], cart: List[Dict[str, Any]]) -> bool:
+    """Rule 04: Détecte une hésitation confiance/prix ou un panier Lycée (2000+ DA) / Cycle complet (4800+ DA)."""
+    low = (text_body or "").lower()
+    trust_tokens = (
+        "confiance", "arnaque", "garantie", "sur", "sûr", "fiable", "scam", "trust", "guarantee",
+        "after delivery", "apres livraison", "après livraison", "hésite", "hesite", "cher", "trop cher",
+        "ثقة", "مضمون", "بعد الاستلام", "خايف", "غالي", "نخاف", "احتيال",
+    )
+    if any(tok in low for tok in trust_tokens):
+        return True
+    items = list(cart or []) + ([draft] if draft and draft.get("sku") else [])
+    for it in items:
+        if str(it.get("level_code") or "").upper() in ("1AS", "2AS", "3AS"):
+            return True
+        if int(it.get("price_dzd") or 0) >= 2000:
+            return True
+    return False
+
+
+def _is_priority_high_value_lead(text_body: str, draft: Dict[str, Any], cart: List[Dict[str, Any]], ad_intent: Dict[str, Any]) -> Tuple[bool, str]:
+    """Rule 06: Identifie les prospects haute valeur (2+ niveaux, cycle complet, ou Lycée + examens/progressions/cahiers journaux)."""
+    low = (text_body or "").lower()
+    levels_mentioned = set(re.findall(r"\b[1-5]a[pms]\b", low))
+    if len(levels_mentioned) >= 2 or len(cart or []) >= 2:
+        return True, f"multi_niveaux ({', '.join(sorted(levels_mentioned)) or len(cart)})"
+    multi_phrases = ("tous les niveaux", "cycle complet", "all levels", "full cycle", "كل المستويات", "الطور كامل", "جميع المستويات")
+    if any(p in low for p in multi_phrases):
+        return True, "cycle_complet"
+    is_lycee = (
+        str(draft.get("cycle_id") or ad_intent.get("cycle_id") or "") == "cycle_secondaire"
+        or str(draft.get("annee_id") or ad_intent.get("annee_id") or "").lower() in ("an_1as", "an_2as", "an_3as")
+        or any(tok in low for tok in ("1as", "2as", "3as", "lycee", "lycée", "high school", "ثانوي"))
+    )
+    high_intent_res = ("exam", "devoir", "composition", "progression", "cahier journal", "cahier", "فروض", "اختبار", "تدرج", "كراس")
+    if is_lycee and any(tok in low for tok in high_intent_res):
+        return True, "lycee_examens_progressions"
+    return False, ""
 
 
 def _is_greeting_message(text_body: str) -> bool:
@@ -1341,6 +1465,9 @@ class FirestoreDatabase:
         self._sessions_cache: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
         self._session_mem_cache: Dict[str, Dict[str, Any]] = {}
         self._dedup_mem_cache: Dict[str, float] = {}
+        self._learning_mem_cache: Dict[str, Dict[str, Any]] = {}
+        self._orders_mem_cache: Dict[int, Dict[str, Any]] = {}
+        self._orders_mem_seq: int = 9000
         self._sample_quota_cache: Dict[str, List[str]] = {}
         self._preview_url_cache: Dict[str, Tuple[float, str, str]] = {}
         self._panel_config_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
@@ -1553,13 +1680,26 @@ class FirestoreDatabase:
             payload["human_requested_at"] = now
         if note:
             payload["last_user_text"] = note[:200]
-        self._require().collection("user_sessions").document(norm).set(payload, merge=True)
+        if norm in self._session_mem_cache:
+            self._session_mem_cache[norm].update(payload)
+        if self.client is not None and not self._is_firestore_paused():
+            try:
+                self.client.collection("user_sessions").document(norm).set(payload, merge=True)
+            except Exception as e:
+                self._trip_quota_breaker(e)
 
     def unmute_phone(self, phone: str) -> None:
         norm = normalize_dz_phone(phone)
-        self._require().collection("user_sessions").document(norm).set(
-            {"muted_until": 0, "human_requested": False, "updated_at": int(time.time())}, merge=True
-        )
+        if not norm:
+            return
+        upd = {"muted_until": 0, "human_handoff_requested": False, "updated_at": int(time.time())}
+        if norm in self._session_mem_cache:
+            self._session_mem_cache[norm].update(upd)
+        if self.client is not None and not self._is_firestore_paused():
+            try:
+                self.client.collection("user_sessions").document(norm).set(upd, merge=True)
+            except Exception as e:
+                self._trip_quota_breaker(e)
 
     def list_all_indexed_files(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         now = time.time()
@@ -2061,8 +2201,11 @@ class FirestoreDatabase:
         window_24h = 23 * 3600 + 30 * 60
         due: List[Tuple[Dict[str, Any], int]] = []
 
-        # Requête filtrée sur l'état (évite de lire toute la collection)
-        q = self._require().collection("user_sessions").where("state", "in", ["PREVIEW_SHOWN", "SELECT_SUPPLEMENTS", "CART_MENU", "WAIT_RECEIPT"])
+        # Rule 03 & 05: Wave 1 à 2h, Wave 2 à 16h (post-RIP) ou fenêtre soir 20:30 UTC+1 (Sam-Mar), arrêt après Wave 2
+        if self.client is None or self._is_firestore_paused():
+            return due
+        is_evening = _is_algeria_evening_prep_window(now)
+        q = self.client.collection("user_sessions").where("state", "in", ["PREVIEW_SHOWN", "SELECT_SUPPLEMENTS", "CART_MENU", "WAIT_RECEIPT"])
         for doc in q.stream():
             r = doc.to_dict() or {}
             stage = int(r.get("reminder_stage", 0))
@@ -2071,16 +2214,33 @@ class FirestoreDatabase:
             elapsed = now - int(r.get("last_user_msg_at") or r.get("updated_at") or now)
             if elapsed > window_24h and not force_all:
                 continue
-            target = min(2, stage + 1) if force_all else (1 if stage == 0 and elapsed >= s1_sec else (2 if stage == 1 and elapsed >= s2_sec else 0))
+            if force_all:
+                target = min(2, stage + 1)
+            elif stage == 0 and elapsed >= s1_sec:
+                target = 1
+            elif stage == 1 and (
+                (r.get("state") == "WAIT_RECEIPT" and elapsed >= s2_sec)
+                or (r.get("state") != "WAIT_RECEIPT" and is_evening and elapsed >= 12 * 3600)
+                or elapsed >= 22 * 3600
+            ):
+                target = 2
+            else:
+                target = 0
             if target > 0:
                 due.append((r, target))
         return due
 
     def mark_relance_stage_sent(self, phone: str, stage: int) -> None:
         now = int(time.time())
-        fs = self._require()
-        fs.collection("user_sessions").document(phone).update({"reminder_stage": stage, "updated_at": now})
-        fs.collection("bot_settings").document("stats_counters").set({f"relance_stage_{stage}_sent": firestore.Increment(1)}, merge=True)
+        if phone in self._session_mem_cache:
+            self._session_mem_cache[phone]["reminder_stage"] = stage
+            self._session_mem_cache[phone]["updated_at"] = now
+        if self.client is not None and not self._is_firestore_paused():
+            try:
+                self.client.collection("user_sessions").document(phone).update({"reminder_stage": stage, "updated_at": now})
+                self.client.collection("bot_settings").document("stats_counters").set({f"relance_stage_{stage}_sent": firestore.Increment(1)}, merge=True)
+            except Exception as e:
+                self._trip_quota_breaker(e)
 
     def get_relance_stats(self) -> Dict[str, int]:
         c: Dict[str, Any] = {}
@@ -2137,38 +2297,74 @@ class FirestoreDatabase:
         self, phone: str, conversation_id: str, email: str, cart: List[Dict[str, Any]],
         total_dzd: int, status: str, receipt_url: str, receipt_hash: str, transaction_id: str, ai_report: Dict[str, Any],
     ) -> int:
-        order_id = self._next_order_id()
-        self._require().collection("orders").document(str(order_id)).set(
-            {
-                "order_id": order_id, "phone": phone, "conversation_id": conversation_id, "email": email,
-                "cart": cart, "total_dzd": total_dzd, "status": status, "receipt_url": receipt_url,
-                "receipt_hash": receipt_hash, "transaction_id": transaction_id, "ai_report": ai_report,
-                "cloned_folder_id": "", "cloned_folder_url": "", "cloned_files": [],
-                "created_at": int(time.time()), "delivered_at": 0,
-            }
-        )
+        if self.client is not None and not self._is_firestore_paused():
+            try:
+                order_id = self._next_order_id()
+                rec = {
+                    "order_id": order_id, "phone": phone, "conversation_id": conversation_id, "email": email,
+                    "cart": cart, "total_dzd": total_dzd, "status": status, "receipt_url": receipt_url,
+                    "receipt_hash": receipt_hash, "transaction_id": transaction_id, "ai_report": ai_report,
+                    "cloned_folder_id": "", "cloned_folder_url": "", "cloned_files": [],
+                    "created_at": int(time.time()), "delivered_at": 0,
+                }
+                self.client.collection("orders").document(str(order_id)).set(rec)
+                self._orders_mem_cache[order_id] = rec
+                return order_id
+            except Exception as e:
+                self._trip_quota_breaker(e)
+        self._orders_mem_seq += 1
+        order_id = self._orders_mem_seq
+        self._orders_mem_cache[order_id] = {
+            "order_id": order_id, "phone": phone, "conversation_id": conversation_id, "email": email,
+            "cart": cart, "total_dzd": total_dzd, "status": status, "receipt_url": receipt_url,
+            "receipt_hash": receipt_hash, "transaction_id": transaction_id, "ai_report": ai_report,
+            "cloned_folder_id": "", "cloned_folder_url": "", "cloned_files": [],
+            "created_at": int(time.time()), "delivered_at": 0,
+        }
         return order_id
 
     def get_order(self, order_id: int) -> Optional[Dict[str, Any]]:
-        doc = self._require().collection("orders").document(str(order_id)).get()
-        return doc.to_dict() if doc.exists else None
+        if order_id in self._orders_mem_cache:
+            return dict(self._orders_mem_cache[order_id])
+        if self.client is not None and not self._is_firestore_paused():
+            try:
+                doc = self.client.collection("orders").document(str(order_id)).get()
+                if doc.exists:
+                    d = doc.to_dict()
+                    self._orders_mem_cache[order_id] = d
+                    return d
+            except Exception as e:
+                self._trip_quota_breaker(e)
+        return None
 
     def get_latest_delivered_order(self, phone: str) -> Optional[Dict[str, Any]]:
-        # Lit l'ID de la dernière commande livrée stocké sur la session (1 lecture, aucun index composite requis)
-        sess_doc = self._require().collection("user_sessions").document(phone).get()
-        if not sess_doc.exists:
-            return None
-        last_oid = int((sess_doc.to_dict() or {}).get("last_delivered_order_id", 0))
-        return self.get_order(last_oid) if last_oid else None
+        sess = self.get_session(phone)
+        last_oid = int(sess.get("last_delivered_order_id", 0))
+        if last_oid:
+            return self.get_order(last_oid)
+        if self.client is not None and not self._is_firestore_paused():
+            try:
+                sess_doc = self.client.collection("user_sessions").document(phone).get()
+                if sess_doc.exists:
+                    last_oid = int((sess_doc.to_dict() or {}).get("last_delivered_order_id", 0))
+                    return self.get_order(last_oid) if last_oid else None
+            except Exception as e:
+                self._trip_quota_breaker(e)
+        return None
 
     def update_order_email(self, order_id: int, email: str) -> None:
-        self._require().collection("orders").document(str(order_id)).update({"email": email})
+        if order_id in self._orders_mem_cache:
+            self._orders_mem_cache[order_id]["email"] = email
+        if self.client is not None and not self._is_firestore_paused():
+            try:
+                self.client.collection("orders").document(str(order_id)).update({"email": email})
+            except Exception as e:
+                self._trip_quota_breaker(e)
 
     def update_order_status(
         self, order_id: int, status: str, cloned_folder_id: str = "", cloned_folder_url: str = "",
         cloned_files: Optional[List[Dict[str, str]]] = None, phone: str = "",
     ) -> None:
-        fs = self._require()
         updates: Dict[str, Any] = {"status": status}
         if status == "DELIVERED":
             updates["delivered_at"] = int(time.time())
@@ -2177,11 +2373,69 @@ class FirestoreDatabase:
             updates["cloned_folder_url"] = cloned_folder_url
         if cloned_files is not None:
             updates["cloned_files"] = cloned_files[:300]
-        fs.collection("orders").document(str(order_id)).update(updates)
-        if status == "DELIVERED":
-            fs.collection("bot_settings").document("stats_counters").set({"orders_delivered": firestore.Increment(1)}, merge=True)
-            if phone:
-                fs.collection("user_sessions").document(phone).set({"last_delivered_order_id": order_id}, merge=True)
+        if order_id in self._orders_mem_cache:
+            self._orders_mem_cache[order_id].update(updates)
+        if self.client is not None and not self._is_firestore_paused():
+            try:
+                self.client.collection("orders").document(str(order_id)).update(updates)
+                if status == "DELIVERED":
+                    self.client.collection("bot_settings").document("stats_counters").set({"orders_delivered": firestore.Increment(1)}, merge=True)
+                    if phone:
+                        self.client.collection("user_sessions").document(phone).set({"last_delivered_order_id": order_id}, merge=True)
+            except Exception as e:
+                self._trip_quota_breaker(e)
+
+
+    def save_learning_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        iid = str(item.get("id") or f"lrn_{uuid.uuid4().hex[:10]}")
+        now = int(time.time())
+        rec = {
+            "id": iid,
+            "kind": str(item.get("kind") or "few_shot"),
+            "status": str(item.get("status") or "pending"),
+            "source": str(item.get("source") or "live"),
+            "question": strip_emojis_pro(str(item.get("question") or ""))[:320],
+            "bad_reply": strip_emojis_pro(str(item.get("bad_reply") or ""))[:320],
+            "ideal_reply": strip_emojis_pro(str(item.get("ideal_reply") or ""))[:400],
+            "error_type": str(item.get("error_type") or "")[:80],
+            "keywords": item.get("keywords") or [],
+            "lang": str(item.get("lang") or "fr"),
+            "created_at": int(item.get("created_at") or now),
+            "updated_at": now,
+        }
+        self._learning_mem_cache[iid] = rec
+        if self.client is not None and not self._is_firestore_paused():
+            try:
+                self.client.collection("learning_items").document(iid).set(rec, merge=True, timeout=4.0)
+            except Exception as e:
+                self._trip_quota_breaker(e)
+        return rec
+
+    def list_learning_items(self, status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        if not self._learning_mem_cache and self.client is not None and not self._is_firestore_paused():
+            try:
+                for doc in self.client.collection("learning_items").stream(timeout=5.0):
+                    d = doc.to_dict() or {}
+                    if d.get("id"):
+                        self._learning_mem_cache[d["id"]] = d
+            except Exception as e:
+                self._trip_quota_breaker(e)
+        items = list(self._learning_mem_cache.values())
+        if status and status != "ALL":
+            items = [x for x in items if x.get("status") == status]
+        items.sort(key=lambda x: -int(x.get("updated_at") or x.get("created_at") or 0))
+        return items[:limit]
+
+    def update_learning_status(self, item_id: str, status: str, ideal_reply: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        items = {x["id"]: x for x in self.list_learning_items(limit=500)}
+        rec = items.get(item_id)
+        if not rec:
+            return None
+        rec["status"] = status
+        if ideal_reply is not None and ideal_reply.strip():
+            rec["ideal_reply"] = strip_emojis_pro(ideal_reply)[:400]
+        rec["updated_at"] = int(time.time())
+        return self.save_learning_item(rec)
 
     def log_support_ticket(self, phone: str, order_id: int, request_text: str, action_taken: str, files_modified: int) -> None:
         fs = self._require()
@@ -2361,6 +2615,14 @@ class NeonPostgresDatabase:
             payload JSONB NOT NULL,
             created_at BIGINT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS learning_items (
+            id TEXT PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT 'pending',
+            kind TEXT NOT NULL DEFAULT 'few_shot',
+            payload JSONB NOT NULL,
+            updated_at BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_learning_status ON learning_items (status, updated_at DESC);
         """
         try:
             with self._conn() as conn:
@@ -2900,7 +3162,19 @@ class NeonPostgresDatabase:
                         elapsed = now - int(r.get("last_user_msg_at") or r.get("updated_at") or now)
                         if elapsed > window_24h and not force_all:
                             continue
-                        target = min(2, stage + 1) if force_all else (1 if stage == 0 and elapsed >= s1_sec else (2 if stage == 1 and elapsed >= s2_sec else 0))
+                        is_evening = _is_algeria_evening_prep_window(now)
+                        if force_all:
+                            target = min(2, stage + 1)
+                        elif stage == 0 and elapsed >= s1_sec:
+                            target = 1
+                        elif stage == 1 and (
+                            (r.get("state") == "WAIT_RECEIPT" and elapsed >= s2_sec)
+                            or (r.get("state") != "WAIT_RECEIPT" and is_evening and elapsed >= 12 * 3600)
+                            or elapsed >= 22 * 3600
+                        ):
+                            target = 2
+                        else:
+                            target = 0
                         if target > 0:
                             due.append((r, target))
         except Exception as e:
@@ -3036,6 +3310,71 @@ class NeonPostgresDatabase:
                 sess = self.get_session(phone)
                 sess["last_delivered_order_id"] = order_id
                 self._save_session_row(phone, sess)
+
+
+    def save_learning_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        iid = str(item.get("id") or f"lrn_{uuid.uuid4().hex[:10]}")
+        now = int(time.time())
+        rec = {
+            "id": iid,
+            "kind": str(item.get("kind") or "few_shot"),
+            "status": str(item.get("status") or "pending"),
+            "source": str(item.get("source") or "live"),
+            "question": strip_emojis_pro(str(item.get("question") or ""))[:320],
+            "bad_reply": strip_emojis_pro(str(item.get("bad_reply") or ""))[:320],
+            "ideal_reply": strip_emojis_pro(str(item.get("ideal_reply") or ""))[:400],
+            "error_type": str(item.get("error_type") or "")[:80],
+            "keywords": item.get("keywords") or [],
+            "lang": str(item.get("lang") or "fr"),
+            "created_at": int(item.get("created_at") or now),
+            "updated_at": now,
+        }
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO learning_items (id, status, kind, payload, updated_at) VALUES (%s, %s, %s, %s, %s) "
+                        "ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, kind=EXCLUDED.kind, payload=EXCLUDED.payload, updated_at=EXCLUDED.updated_at",
+                        (iid, rec["status"], rec["kind"], PgJson(rec), now),
+                    )
+        except Exception as e:
+            logger.warning(f"Neon save_learning_item erreur: {e}")
+        return rec
+
+    def list_learning_items(self, status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    if status and status != "ALL":
+                        cur.execute("SELECT payload FROM learning_items WHERE status = %s ORDER BY updated_at DESC LIMIT %s", (status, limit))
+                    else:
+                        cur.execute("SELECT payload FROM learning_items ORDER BY updated_at DESC LIMIT %s", (limit,))
+                    return [r[0] for r in cur.fetchall() if isinstance(r[0], dict)]
+        except Exception as e:
+            logger.warning(f"Neon list_learning_items erreur: {e}")
+            return []
+
+    def update_learning_status(self, item_id: str, status: str, ideal_reply: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT payload FROM learning_items WHERE id = %s", (item_id,))
+                    row = cur.fetchone()
+                    if not row or not isinstance(row[0], dict):
+                        return None
+                    rec = dict(row[0])
+                    rec["status"] = status
+                    if ideal_reply is not None and ideal_reply.strip():
+                        rec["ideal_reply"] = strip_emojis_pro(ideal_reply)[:400]
+                    rec["updated_at"] = int(time.time())
+                    cur.execute(
+                        "UPDATE learning_items SET status = %s, payload = %s, updated_at = %s WHERE id = %s",
+                        (status, PgJson(rec), rec["updated_at"], item_id),
+                    )
+                    return rec
+        except Exception as e:
+            logger.warning(f"Neon update_learning_status erreur: {e}")
+            return None
 
     def log_support_ticket(self, phone: str, order_id: int, request_text: str, action_taken: str, files_modified: int) -> None:
         now = int(time.time())
@@ -3592,8 +3931,103 @@ class GoogleWorkspaceDeliveryAndSupportService:
             logger.error(f"[Drive Share] Échec partage éditeur {email}: {e}")
             return False
 
+    def grant_readonly_access(self, folder_id: str, email: str, cloned_files: Optional[List[Dict[str, str]]] = None) -> str:
+        """
+        Pay After Delivery (Lecture seule révocable) :
+        Partage le dossier en mode Lecteur ('reader') et active copyRequiresWriterPermission=True
+        sur les fichiers pour bloquer téléchargement/copie tant que le paiement n'est pas confirmé.
+        """
+        svc = self._get_drive_client()
+        if not svc or not folder_id or not email:
+            return ""
+        perm_id = ""
+        try:
+            try:
+                svc.files().update(fileId=folder_id, body={"copyRequiresWriterPermission": True}, supportsAllDrives=True).execute()
+            except Exception:
+                pass
+            for cf in (cloned_files or [])[:150]:
+                fid = cf.get("file_id")
+                if fid:
+                    try:
+                        svc.files().update(fileId=fid, body={"copyRequiresWriterPermission": True}, supportsAllDrives=True).execute()
+                    except Exception:
+                        pass
+            res = svc.permissions().create(
+                fileId=folder_id,
+                body={"type": "user", "role": "reader", "emailAddress": email.strip()},
+                sendNotificationEmail=True,
+                fields="id",
+                supportsAllDrives=True,
+            ).execute()
+            perm_id = str(res.get("id") or "")
+        except Exception as e:
+            logger.error(f"[Drive Share] Échec partage lecture seule {email}: {e}")
+        return perm_id
+
+    def unlock_and_upgrade_to_editor(self, folder_id: str, email: str, cloned_files: Optional[List[Dict[str, str]]] = None) -> bool:
+        """Après paiement d'une commande Pay-After-Delivery : débloque copie/téléchargement et passe en Éditeur."""
+        svc = self._get_drive_client()
+        if not svc or not folder_id:
+            return False
+        try:
+            try:
+                svc.files().update(fileId=folder_id, body={"copyRequiresWriterPermission": False}, supportsAllDrives=True).execute()
+            except Exception:
+                pass
+            for cf in (cloned_files or [])[:150]:
+                fid = cf.get("file_id")
+                if fid:
+                    try:
+                        svc.files().update(fileId=fid, body={"copyRequiresWriterPermission": False}, supportsAllDrives=True).execute()
+                    except Exception:
+                        pass
+            return self.grant_editor_access(folder_id, email)
+        except Exception as e:
+            logger.error(f"[Drive Upgrade] Échec passage Éditeur {folder_id}: {e}")
+            return False
+
+    def revoke_drive_access(self, folder_id: str, permission_id: str = "", email: str = "") -> bool:
+        """Révoque immédiatement l'accès Lecture Seule d'un dossier Drive en cas de non-paiement."""
+        svc = self._get_drive_client()
+        if not svc or not folder_id:
+            return False
+        try:
+            if permission_id:
+                svc.permissions().delete(fileId=folder_id, permissionId=permission_id, supportsAllDrives=True).execute()
+                return True
+            if email:
+                perms = svc.permissions().list(fileId=folder_id, fields="permissions(id,emailAddress,role)", supportsAllDrives=True).execute().get("permissions", [])
+                revoked = False
+                for p in perms:
+                    if str(p.get("emailAddress") or "").strip().lower() == email.strip().lower() and p.get("role") != "owner":
+                        svc.permissions().delete(fileId=folder_id, permissionId=p["id"], supportsAllDrives=True).execute()
+                        revoked = True
+                return revoked
+        except Exception as e:
+            logger.error(f"[Drive Revoke] Échec révocation {folder_id} ({permission_id or email}): {e}")
+        return False
+
+    def list_social_proof_images(self, folder_id_override: str = "") -> List[Dict[str, str]]:
+        """Liste les captures d'avis enseignants (images) dans le dossier Drive de preuve sociale."""
+        cfg = db.get_panel_config(force_refresh=False)
+        raw_fid = (folder_id_override or cfg.get("social_proof_folder_id") or Config.SOCIAL_PROOF_FOLDER_ID or "").strip()
+        fid = extract_drive_folder_id(raw_fid)
+        if not fid:
+            return []
+        svc = self._get_drive_client()
+        if not svc:
+            return []
+        try:
+            q = f"'{fid}' in parents and trashed = false and mimeType contains 'image/'"
+            res = svc.files().list(q=q, fields="files(id,name,mimeType)", pageSize=30, supportsAllDrives=True, includeItemsFromAllDrives=True).execute()
+            return list(res.get("files") or [])
+        except Exception as e:
+            logger.warning(f"[Social Proof] Échec lecture dossier {fid}: {e}")
+            return []
+
     def clone_pack_folder_for_client(
-        self, order_id: int, phone: str, client_email: str, cart_items: List[Dict[str, Any]]
+        self, order_id: int, phone: str, client_email: str, cart_items: List[Dict[str, Any]], read_only: bool = False
     ) -> Tuple[str, str, List[Dict[str, str]]]:
         svc = self._get_drive_client()
         if not svc:
@@ -3668,7 +4102,10 @@ class GoogleWorkspaceDeliveryAndSupportService:
                     cloned_files.append(res)
 
         if client_email:
-            self.grant_editor_access(root_folder_id, client_email)
+            if read_only:
+                self.grant_readonly_access(root_folder_id, client_email, cloned_files=cloned_files)
+            else:
+                self.grant_editor_access(root_folder_id, client_email)
 
         gc.collect()
         return root_folder_id, f"https://drive.google.com/drive/folders/{root_folder_id}", cloned_files
@@ -3795,32 +4232,229 @@ class GoogleWorkspaceDeliveryAndSupportService:
             return len(modified), modified
         return 0, []
 
-    def send_delivery_email_with_clone_link(
-        self, recipient_email: str, order_id: int, folder_url: str, cart_items: List[Dict[str, Any]], file_count: int
-    ) -> bool:
-        if not recipient_email or not Config.SMTP_USER:
-            return True
+    def _download_drive_file_bytes(self, file_id: str, mime_type: str = "") -> Tuple[Optional[bytes], str]:
+        """Télécharge un fichier Drive (ou exporte un Google Doc/Sheet/Slide en Office) avec retry 429/5xx."""
+        svc = self._get_drive_client()
+        if not svc or not file_id or str(file_id).startswith(("DEMO_", "CURR_")):
+            return None, ""
+        export_map = {
+            "application/vnd.google-apps.document": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"),
+            "application/vnd.google-apps.spreadsheet": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"),
+            "application/vnd.google-apps.presentation": ("application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx"),
+        }
+        for attempt in range(3):
+            try:
+                if mime_type in export_map:
+                    exp_mime, exp_ext = export_map[mime_type]
+                    req = svc.files().export_media(fileId=file_id, mimeType=exp_mime)
+                else:
+                    exp_ext = ""
+                    req = svc.files().get_media(fileId=file_id, supportsAllDrives=True)
+                buf = io.BytesIO()
+                downloader = MediaIoBaseDownload(buf, req)
+                done = False
+                while not done:
+                    _, done = downloader.next_chunk()
+                return buf.getvalue(), exp_ext
+            except Exception as e:
+                if attempt < 2 and any(tok in str(e).lower() for tok in ("429", "403", "ratelimit", "500", "503")):
+                    time.sleep(0.8 * (2 ** attempt))
+                    continue
+                logger.warning(f"[Drive ZIP] Échec téléchargement {file_id}: {e}")
+                return None, ""
+        return None, ""
+
+    def build_order_zip_archive(
+        self,
+        order_id: int,
+        cloned_files: List[Dict[str, str]],
+        cart_items: List[Dict[str, Any]],
+        dest_folder_id: str = "",
+    ) -> Tuple[Optional[bytes], str, str, int, float]:
+        """
+        Compile les fichiers commandés dans une archive .zip.
+        - Si taille <= EMAIL_MAX_ZIP_MB (défaut 20 Mo) : retourne zip_bytes pour pièce jointe email directe.
+        - Si taille > EMAIL_MAX_ZIP_MB : téléverse le .zip sur Drive et retourne un lien de téléchargement direct.
+        Retourne : (zip_bytes_or_none, zip_filename, zip_download_url, zipped_count, size_mb)
+        """
+        first_slug = re.sub(
+            r"[^A-Za-z0-9_-]",
+            "_",
+            f"{cart_items[0].get('level_code', 'Pack')}_{cart_items[0].get('matiere_id', 'mat')}",
+        ) if cart_items else "Pack"
+        zip_filename = f"Pack_{first_slug}_Cmd{order_id}.zip"
+
+        # Source des fichiers : priorité aux fichiers clonés, sinon index Drive direct
+        source_files: List[Dict[str, str]] = list(cloned_files or [])
+        if not source_files and cart_items:
+            seen_ids = set()
+            for item in cart_items:
+                matched = db.query_indexed_files(
+                    item.get("cycle_id", ""),
+                    item.get("matiere_id", ""),
+                    item.get("level_code", ""),
+                    item.get("allowed_resource_codes") or ["02"],
+                    item.get("custom_note", ""),
+                )
+                for mf in matched:
+                    fid = str(mf.get("file_id") or "")
+                    if not fid or fid in seen_ids or fid.startswith(("DEMO_", "CURR_")):
+                        continue
+                    seen_ids.add(fid)
+                    rel = "/".join(p for p in (mf.get("level_code", ""), mf.get("macro_unit", ""), mf.get("micro_seq", "")) if p)
+                    source_files.append({
+                        "file_id": fid,
+                        "file_name": str(mf.get("file_name") or f"{fid}.docx"),
+                        "mime_type": str(mf.get("mime_type") or ""),
+                        "rel_path": rel,
+                    })
+
+        if not source_files or not self._get_drive_client():
+            return None, zip_filename, "", 0, 0.0
+
+        def _fetch_one(finfo: Dict[str, str]) -> Optional[Tuple[str, bytes]]:
+            raw, exp_ext = self._download_drive_file_bytes(finfo["file_id"], finfo.get("mime_type", ""))
+            if not raw:
+                return None
+            fname = str(finfo.get("file_name") or "document.docx").strip()
+            if exp_ext and not fname.lower().endswith(exp_ext):
+                fname += exp_ext
+            rel = str(finfo.get("rel_path") or "").strip("/")
+            arcname = f"{rel}/{fname}" if rel else fname
+            return arcname, raw
+
+        zip_buf = io.BytesIO()
+        zipped_count = 0
+        used_names = set()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for fut in as_completed([pool.submit(_fetch_one, fi) for fi in source_files[:250]]):
+                    res = fut.result()
+                    if not res:
+                        continue
+                    arcname, raw = res
+                    if arcname in used_names:
+                        arcname = f"{zipped_count}_{arcname}"
+                    used_names.add(arcname)
+                    zf.writestr(arcname, raw)
+                    zipped_count += 1
+
+        if zipped_count == 0:
+            return None, zip_filename, "", 0, 0.0
+
+        zip_bytes = zip_buf.getvalue()
+        size_mb = round(len(zip_bytes) / (1024 * 1024), 2)
+        max_bytes = max(1, Config.EMAIL_MAX_ZIP_MB) * 1024 * 1024
+        if len(zip_bytes) <= max_bytes:
+            return zip_bytes, zip_filename, "", zipped_count, size_mb
+
+        # Archive trop lourde pour une pièce jointe SMTP (> EMAIL_MAX_ZIP_MB) -> hébergement Drive avec lien direct
+        zip_download_url = ""
         try:
+            svc = self._get_drive_client()
+            if svc:
+                meta: Dict[str, Any] = {"name": zip_filename, "mimeType": "application/zip"}
+                if dest_folder_id:
+                    meta["parents"] = [dest_folder_id]
+                elif Config.CLIENT_CLONES_PARENT_FOLDER_ID:
+                    meta["parents"] = [Config.CLIENT_CLONES_PARENT_FOLDER_ID]
+                media = MediaIoBaseUpload(io.BytesIO(zip_bytes), mimetype="application/zip", resumable=True)
+                uploaded = svc.files().create(body=meta, media_body=media, fields="id", supportsAllDrives=True).execute()
+                zid = uploaded.get("id", "")
+                if zid:
+                    svc.permissions().create(
+                        fileId=zid,
+                        body={"type": "anyone", "role": "reader"},
+                        supportsAllDrives=True,
+                    ).execute()
+                    zip_download_url = f"https://drive.google.com/uc?export=download&id={zid}"
+        except Exception as e:
+            logger.error(f"[Drive ZIP] Échec upload archive > {Config.EMAIL_MAX_ZIP_MB} Mo: {e}")
+        gc.collect()
+        return None, zip_filename, zip_download_url, zipped_count, size_mb
+
+    def send_delivery_email_with_clone_link(
+        self,
+        recipient_email: str,
+        order_id: int,
+        folder_url: str,
+        cart_items: List[Dict[str, Any]],
+        file_count: int,
+        zip_bytes: Optional[bytes] = None,
+        zip_filename: str = "",
+        zip_download_url: str = "",
+        lang: str = "fr",
+    ) -> Tuple[bool, str]:
+        if not recipient_email:
+            return False, "Adresse email absente"
+        if not Config.SMTP_USER or not Config.SMTP_PASSWORD:
+            return False, "SMTP_USER ou SMTP_PASSWORD non configuré sur Render"
+        try:
+            l = lang if lang in ("fr", "en", "ar") else "fr"
             msg = EmailMessage()
-            msg["Subject"] = f"مجلدك الخاص جاهز للتعديل (الطلب #{order_id})"
-            msg["From"] = f"{Config.SENDER_NAME} <{Config.SMTP_USER}>"
+            sender_addr = Config.SMTP_FROM or Config.SMTP_USER
+            msg["From"] = f"{Config.SENDER_NAME} <{sender_addr}>"
             msg["To"] = recipient_email
-            items_html = "".join(f"<li><strong>{i['matiere_label']} ({i['annee_label']})</strong></li>" for i in cart_items)
-            msg.set_content(f"تم تأكيد طلبك #{order_id}. رابط مجلدك (وضع محرر): {folder_url}")
-            msg.add_alternative(
-                f"<html lang='ar' dir='rtl'><body style='font-family:Tahoma,Arial;direction:rtl;'>"
-                f"<h3>نسختك الخاصة جاهزة ({file_count} ملف)</h3><ul>{items_html}</ul>"
-                f"<p><a href='{folder_url}'style='background:#0b8043;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;'>فتح مجلدك على Google Drive</a></p>"
-                f"</body></html>",
-                subtype="html",
+            items_html = "".join(
+                f"<li><strong>{i.get('matiere_label', '')} ({i.get('annee_label', '')})</strong></li>"
+                for i in (cart_items or [])
             )
-            with smtplib.SMTP_SSL(Config.SMTP_HOST, Config.SMTP_PORT) as server:
-                server.login(Config.SMTP_USER, Config.SMTP_PASSWORD)
-                server.send_message(msg)
-            return True
+
+            if l == "en":
+                msg["Subject"] = f"Your teaching pack is ready (Order #{order_id})"
+                zip_note = (
+                    f"<p>Your complete archive <strong>{zip_filename}</strong> is attached directly to this email.</p>"
+                    if zip_bytes else (
+                        f"<p><a href='{zip_download_url}' style='background:#1d4ed8;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;'>Download complete ZIP archive ({zip_filename})</a></p>"
+                        if zip_download_url else ""
+                    )
+                )
+                drive_btn = f"<p><a href='{folder_url}' style='background:#0b8043;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;'>Open your Google Drive folder</a></p>" if folder_url else ""
+                plain = f"Your order #{order_id} is ready." + (f" ZIP link: {zip_download_url}" if zip_download_url else "") + (f" Drive folder: {folder_url}" if folder_url else "")
+                html = f"<html lang='en'><body style='font-family:Arial,sans-serif;'><h3>Your teaching pack is ready</h3><ul>{items_html}</ul>{zip_note}{drive_btn}</body></html>"
+            elif l == "ar":
+                msg["Subject"] = f"حقيبتك البيداغوجية جاهزة (الطلب #{order_id})"
+                zip_note = (
+                    f"<p>تجد الملف المضغوط <strong>{zip_filename}</strong> مرفقاً مباشرة مع هذا البريد.</p>"
+                    if zip_bytes else (
+                        f"<p><a href='{zip_download_url}' style='background:#1d4ed8;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;'>تحميل الملف المضغوط (.zip)</a></p>"
+                        if zip_download_url else ""
+                    )
+                )
+                drive_btn = f"<p><a href='{folder_url}' style='background:#0b8043;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;'>فتح مجلدك على Google Drive</a></p>" if folder_url else ""
+                plain = f"تم تأكيد طلبك #{order_id}." + (f" رابط التحميل المباشر (.zip): {zip_download_url}" if zip_download_url else "") + (f" رابط مجلدك: {folder_url}" if folder_url else "")
+                html = f"<html lang='ar' dir='rtl'><body style='font-family:Tahoma,Arial;direction:rtl;'><h3>حقيبتك جاهزة للتعديل</h3><ul>{items_html}</ul>{zip_note}{drive_btn}</body></html>"
+            else:
+                msg["Subject"] = f"Votre pack pédagogique est prêt (Commande #{order_id})"
+                zip_note = (
+                    f"<p>Votre archive complète <strong>{zip_filename}</strong> est jointe directement à cet email.</p>"
+                    if zip_bytes else (
+                        f"<p><a href='{zip_download_url}' style='background:#1d4ed8;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;'>Télécharger le pack complet (.zip)</a></p>"
+                        if zip_download_url else ""
+                    )
+                )
+                drive_btn = f"<p><a href='{folder_url}' style='background:#0b8043;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;'>Ouvrir votre dossier Google Drive</a></p>" if folder_url else ""
+                plain = f"Votre commande #{order_id} est prête." + (f" Téléchargement ZIP : {zip_download_url}" if zip_download_url else "") + (f" Dossier Drive : {folder_url}" if folder_url else "")
+                html = f"<html lang='fr'><body style='font-family:Arial,sans-serif;'><h3>Votre pack pédagogique est prêt</h3><ul>{items_html}</ul>{zip_note}{drive_btn}</body></html>"
+
+            msg.set_content(plain)
+            msg.add_alternative(html, subtype="html")
+            if zip_bytes and zip_filename:
+                msg.add_attachment(zip_bytes, maintype="application", subtype="zip", filename=zip_filename)
+
+            if int(Config.SMTP_PORT) == 587:
+                with smtplib.SMTP(Config.SMTP_HOST, Config.SMTP_PORT, timeout=30) as server:
+                    server.starttls()
+                    server.login(Config.SMTP_USER, Config.SMTP_PASSWORD)
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP_SSL(Config.SMTP_HOST, Config.SMTP_PORT, timeout=30) as server:
+                    server.login(Config.SMTP_USER, Config.SMTP_PASSWORD)
+                    server.send_message(msg)
+            return True, "Email envoyé"
         except Exception as e:
             logger.error(f"Erreur email SMTP: {e}")
-            return False
+            return False, f"Erreur SMTP: {str(e)[:120]}"
 
 
 drive_service = GoogleWorkspaceDeliveryAndSupportService()
@@ -3902,15 +4536,42 @@ def get_exact_titles_and_locked_preview(phone: str, item: Dict[str, Any]) -> Tup
 # ==============================================================================
 # 6. ASSISTANT IA (VENTE + VISION IMAGE/PDF + SAV API)
 # ==============================================================================
-_RUNTIME_EMOJI_RE = re.compile(
-    "(?:[🌀-🫿]|[☀-➿]|[⌀-⏿]|[⬀-⯿]|[🇦-🇿])"
-    "(?:[️‍][🌀-🫿☀-➿️]*)*"
-)
+_RUNTIME_EMOJI_RE = re.compile("[\U0001F100-\U0001FAFF\u2600-\u27BF\u2300-\u23FF]+")
+
 
 
 def strip_emojis_pro(text: str) -> str:
-    cleaned = _RUNTIME_EMOJI_RE.sub("", str(text or "")).replace("️", "")
+    cleaned = _RUNTIME_EMOJI_RE.sub("", str(text or "")).replace("\ufe0f", "")
+    # Rule 09: Corriger le bug de script mixte "mذكرات" -> "مذكرات"
+    cleaned = re.sub(r"\bm(?=[\u0600-\u06FF])", "م", cleaned, flags=re.I)
+    # Rule 09: Empêcher la corruption WhatsApp ":*" -> emoji bisou
+    cleaned = re.sub(r"\*([^*\n]+?)\s*:\*(?=\s|$)", r"*\1* :", cleaned)
+    cleaned = cleaned.replace(":*", ":")
     return re.sub(r"  +", " ", cleaned).strip()
+
+
+def split_into_scannable_bubbles(text: str, max_chars: int = 320) -> List[str]:
+    """Rule 09 + v2.0: Supporte le séparateur explicite |||SPLIT||| et découpe les murs de texte (>320 chars) en 2 bulles lisibles."""
+    raw_str = str(text or "")
+    raw_str = re.sub(r"\[(?:STATE|TAG):[^\]]+\]", "", raw_str).strip()
+    if "|||SPLIT|||" in raw_str:
+        return [strip_emojis_pro(p) for p in raw_str.split("|||SPLIT|||") if strip_emojis_pro(p)][:3]
+    clean = strip_emojis_pro(raw_str)
+    if len(clean) <= max_chars:
+        return [clean] if clean else []
+    parts = [p.strip() for p in re.split(r"\n\n+", clean) if p.strip()]
+    if len(parts) >= 2:
+        b1, b2_parts = parts[0], parts[1:]
+        while len(b2_parts) > 1 and len(b1) + len(b2_parts[0]) + 2 <= max_chars:
+            b1 = f"{b1}\n\n{b2_parts.pop(0)}"
+        b2 = "\n\n".join(b2_parts)
+        return [b1[:max_chars * 2], b2[:max_chars * 2]]
+    cut = clean.rfind(". ", 120, max_chars)
+    if cut == -1:
+        cut = clean.rfind("\n", 120, max_chars)
+    if cut > 80:
+        return [clean[:cut + 1].strip(), clean[cut + 1:].strip()]
+    return [clean]
 
 
 def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
@@ -4099,6 +4760,57 @@ class SmartTeacherAIAssistant:
             logger.warning(f"Groq Whisper échoué: {e}")
         return None
 
+    def _format_approved_learning_examples(self, lang: str = "fr") -> str:
+        try:
+            approved = db.list_learning_items(status="approved", limit=12)
+        except Exception:
+            approved = []
+        if not approved:
+            return ""
+        lines = ["Exemples validés par Mme Ilhem (à suivre en priorité) :"]
+        for it in approved[:8]:
+            q = str(it.get("question") or "").strip()
+            a = str(it.get("ideal_reply") or "").strip()
+            if q and a:
+                lines.append(f"- Si un prof demande « {q[:120]} » -> répondre dans cet esprit : « {a[:180]} »")
+        return "\n".join(lines) if len(lines) > 1 else ""
+
+    async def mine_meta_agent_errors_from_transcripts(self, transcripts: List[str], source_label: str = "zernio_history") -> List[Dict[str, Any]]:
+        """Analyse un lot de conversations historiques (ex: 1800 convos WhatsApp / Meta Business Agent) via Groq -> OpenRouter pour extraire erreurs et bonnes réponses."""
+        if not transcripts:
+            return []
+        joined = "\n---\n".join(t[:900] for t in transcripts[:12])[:9500]
+        sys_prompt = (
+            "Tu es un auditeur expert de conversations commerciales WhatsApp pour enseignants en Algérie (Mme Ilhem Boucherit). "
+            "Analyse ces anciennes conversations (qui contiennent parfois des réponses ratées de Meta Business Agent et des vraies réponses humaines de Mme Ilhem). "
+            "Extrais 3 à 6 leçons concrètes de haute valeur : erreurs fréquentes de Meta Business Agent (boucles, incompréhension du darija/fautes, réponses robotiques, objections prix/format mal gérées) "
+            "ET les meilleures réponses naturelles humaines. "
+            "RÈGLES STRICTES : AUCUN emoji, ne jamais mentionner plusieurs matières, réponses courtes (1-2 phrases max) dans la langue du prof. "
+            "Retourne STRICTEMENT un objet JSON : "
+            '{"lessons": [{"kind": "meta_error_lesson"|"faq_suggestion"|"few_shot", "error_type": "...", "lang": "fr"|"ar"|"en", "question": "...", "bad_reply": "...", "ideal_reply": "...", "keywords": ["..."]}]}'
+        )
+        parsed, provider = await self._generate_text_json_chain(sys_prompt, f"Conversations historiques à analyser :\n{joined}")
+        if not parsed:
+            return []
+        raw_lessons = parsed.get("lessons") if isinstance(parsed.get("lessons"), list) else []
+        saved: List[Dict[str, Any]] = []
+        for l in raw_lessons[:8]:
+            if not isinstance(l, dict) or not l.get("question") or not l.get("ideal_reply"):
+                continue
+            item = db.save_learning_item({
+                "kind": l.get("kind") or "meta_error_lesson",
+                "status": "pending",
+                "source": f"{source_label}:{provider}",
+                "question": l.get("question", ""),
+                "bad_reply": l.get("bad_reply", ""),
+                "ideal_reply": l.get("ideal_reply", ""),
+                "error_type": l.get("error_type", "meta_agent_error"),
+                "keywords": l.get("keywords") or [],
+                "lang": l.get("lang") or detect_user_language(str(l.get("question") or ""), "fr"),
+            })
+            saved.append(item)
+        return saved
+
     def _build_sales_prompt(self, session: Dict[str, Any]) -> str:
         lang = session.get("lang", "ar")
         lang_instruction = {
@@ -4120,7 +4832,12 @@ class SmartTeacherAIAssistant:
         3) Ne mentionne JAMAIS le nombre total de fichiers (ex: "168 fichiers") ni de noms de fichiers techniques.
         4) Comprends les différents types de ressources disponibles dans notre index : fiches de cours, progressions/cahier du prof, devoirs et examens (T1/T2/T3 avec corrigés), TD/remédiation, flashcards.
         5) Si la matière ou le niveau est déjà dans la sélection mémorisée ou l'historique, ne les redemande JAMAIS.
+        6) Si l'enseignant n'aime pas le format, la mise en page ou le modèle, propose-lui immédiatement du SUR-MESURE (adaptation au canevas de son inspecteur ou de son établissement).
+        7) Si l'enseignant hésite sur la confiance ou le prix, ou demande le Lycée (2000+ DZD) / cycle complet, propose-lui le PAIEMENT APRÈS LIVRAISON en accès Google Drive LECTURE SEULE (vérification avant paiement, puis déblocage Éditeur + ZIP après reçu).
+        7b) N'escalade JAMAIS automatiquement vers un humain (needs_human_admin=false) sauf si l'enseignant demande explicitement à parler à Mme Ilhem / un humain.
+        8) Garde chaque réponse très courte (maximum 320 caractères), sans aucun emoji, sans jamais écrire ':*' ni 'mذكرات'.
         {idx_summary}
+        {self._format_approved_learning_examples(lang)}
         Livraison : échantillon gratuit en Word (.docx) (max {Config.MAX_FREE_SAMPLES_PER_USER} par personne), puis dossier Google Drive personnel modifiable.
         Tarifs : Lycée {Config.LYCEE_YEAR_DZD} DZD | Moyen {Config.COLLEGE_YEAR_DZD} DZD | Primaire {Config.PRIMAIRE_YEAR_DZD} DZD | Option Examens +{Config.ADDON_YEAR_DZD} DZD (ou {Config.ADDON_STANDALONE_DZD} DZD seuls).
         Paiement : BaridiMob RIP {Config.CCP_RIP} | CCP {Config.CCP_COMPTE} | {Config.CCP_TITULAIRE}.
@@ -4213,6 +4930,7 @@ ai_assistant = SmartTeacherAIAssistant()
 # 7. CLIENT ZERNIO WHATSAPP API v1
 # ==============================================================================
 _SIM_CAPTURE_VAR: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar("_SIM_CAPTURE_VAR", default=None)
+_SIM_BYPASS_PAYMENT_VAR: contextvars.ContextVar[bool] = contextvars.ContextVar("_SIM_BYPASS_PAYMENT_VAR", default=False)
 
 
 class ZernioWhatsAppClient:
@@ -4264,15 +4982,19 @@ class ZernioWhatsAppClient:
         return None
 
     async def send_text(self, conversation_id: str, body: str) -> None:
-        await self._post_message(conversation_id, {"message": body[:4096], "linkPreview": False})
+        bubbles = split_into_scannable_bubbles(body, max_chars=320)
+        for b in bubbles[:2]:
+            await self._post_message(conversation_id, {"message": b[:4096], "linkPreview": False})
 
     async def send_reply_buttons(
         self, conversation_id: str, body_text: str, buttons: List[Tuple[str, str]],
         attachment_url: Optional[str] = None, attachment_type: Optional[str] = None, attachment_name: Optional[str] = None,
     ) -> None:
+        clean_body = strip_emojis_pro(body_text)
+        clean_buttons = [{"type": "postback", "title": strip_emojis_pro(t)[:20], "payload": bid} for bid, t in buttons[:3]]
         payload: Dict[str, Any] = {
-            "message": body_text[:1024], "linkPreview": False,
-            "buttons": [{"type": "postback", "title": t[:20], "payload": bid} for bid, t in buttons[:3]],
+            "message": clean_body[:1024], "linkPreview": False,
+            "buttons": clean_buttons,
         }
         if attachment_url and attachment_type in ("image", "video", "file"):
             payload["attachmentUrl"] = attachment_url
@@ -4353,6 +5075,53 @@ class ZernioWhatsAppClient:
         if public_url:
             db.set_cached_preview_url(drive_file_id, public_url, clean_pdf_name)
         return public_url, clean_pdf_name
+
+    async def list_inbox_conversations(self, limit: int = 30, cursor: str = "") -> Tuple[List[Dict[str, Any]], str]:
+        """Récupère les anciennes conversations WhatsApp depuis Zernio Inbox API v1 avec pagination par curseur."""
+        if not Config.ZERNIO_API_KEY:
+            return [], ""
+        params: Dict[str, Any] = {"platform": "whatsapp", "limit": min(max(1, limit), 50)}
+        if self.account_id:
+            params["accountId"] = self.account_id
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            r = await self.http.get(f"{self.base_url}/inbox/conversations", headers={"Authorization": f"Bearer {Config.ZERNIO_API_KEY}"}, params=params)
+            if r.status_code >= 400:
+                logger.warning(f"Zernio list_inbox_conversations HTTP {r.status_code}: {r.text[:200]}")
+                return [], ""
+            data = r.json()
+            convs = data.get("conversations") or data.get("data") or (data if isinstance(data, list) else [])
+            next_cur = str(
+                data.get("nextCursor")
+                or data.get("cursor")
+                or (data.get("pagination") or {}).get("nextCursor")
+                or ""
+            )
+            return (convs if isinstance(convs, list) else []), next_cur
+        except Exception as e:
+            logger.warning(f"Exception list_inbox_conversations: {e}")
+            return [], ""
+
+    async def list_conversation_messages(self, conversation_id: str, limit: int = 30) -> List[Dict[str, Any]]:
+        if not Config.ZERNIO_API_KEY or not conversation_id:
+            return []
+        params: Dict[str, Any] = {"limit": min(max(1, limit), 50)}
+        if self.account_id:
+            params["accountId"] = self.account_id
+        try:
+            r = await self.http.get(
+                f"{self.base_url}/inbox/conversations/{conversation_id}/messages",
+                headers={"Authorization": f"Bearer {Config.ZERNIO_API_KEY}"},
+                params=params,
+            )
+            if r.status_code >= 400:
+                return []
+            data = r.json()
+            msgs = data.get("messages") or data.get("data") or (data if isinstance(data, list) else [])
+            return msgs if isinstance(msgs, list) else []
+        except Exception:
+            return []
 
     async def download_attachment_bytes(
         self, attachment_url: str, conversation_id: str = "", platform_msg_id: str = "", idx: int = 0
@@ -4756,24 +5525,40 @@ async def send_preview_and_confirm_buttons(phone: str, conv_id: str, item: Dict[
     if sample_file and not limit_reached:
         preview_url, preview_name = await wa.get_or_upload_preview_docx_url(sample_file["file_id"], sample_file["file_name"])
 
+    offer_pad = _should_offer_pay_after_delivery("", item, [])
     if l == "fr":
+        reassure = "S'ouvre sur téléphone et PC (Word .docx modifiable, transférable à la photocopieuse), progressions et évaluations incluses."
+        anchor = f"Pack annuel complet : *{item['price_dzd']} DA* (moins de 6 DA/jour pour économiser 2h par soir et rester prêt pour l'Inspecteur). Je vous envoie le RIP BaridiMob / CCP ?"
         if limit_reached:
-            body_text = f"Vous avez déjà reçu vos {max_s} échantillons gratuits. Le pack complet *{m_lbl} {lvl_code}* ({res_label}, format Word modifiable) est à *{item['price_dzd']} DZD*."
+            body_text = f"Vous avez déjà reçu vos {max_s} échantillons gratuits. {anchor}"
         else:
-            body_text = f"Voici un échantillon de nos {res_label} (*{m_lbl} {lvl_code}*) en format Word (.docx) modifiable ({used_count}/{max_s}).\nDites-moi ce que vous en pensez ! Le pack complet est à *{item['price_dzd']} DZD*."
-        btns = [("act_buy_now", f"Commander ({item['price_dzd']} DZD)"[:20]), ("act_help_human", "Parler à Mme Ilhem")]
+            body_text = f"Voici votre échantillon {res_label} (*{m_lbl} {lvl_code}*, {used_count}/{max_s}).\n{reassure}\n{anchor}"
+        btns = [("act_buy_now", "Oui, envoyer RIP"[:20])]
+        if offer_pad:
+            btns.append(("act_pay_after_delivery", "Vérifier avant payer"[:20]))
+        btns.append(("act_help_human", "Parler à Mme Ilhem"))
     elif l == "en":
+        reassure = "Opens on phone & PC in editable Word (.docx) format, ready to forward to any print shop, with progressions & evaluations included."
+        anchor = f"Full-year pack: *{item['price_dzd']} DA* (less than 6 DA/day to save 2h every evening and stay Inspector-ready). Shall I send our BaridiMob / CCP details?"
         if limit_reached:
-            body_text = f"You have already received your {max_s} free samples. The complete *{m_lbl} {lvl_code}* pack ({res_label}, editable Word format) is *{item['price_dzd']} DZD*."
+            body_text = f"You have already received your {max_s} free samples. {anchor}"
         else:
-            body_text = f"Here is a sample of our editable Word (.docx) {res_label} for *{m_lbl} {lvl_code}* ({used_count}/{max_s}).\nLet me know what you think! The complete pack is *{item['price_dzd']} DZD*."
-        btns = [("act_buy_now", f"Order ({item['price_dzd']} DZD)"[:20]), ("act_help_human", "Talk to Mme Ilhem")]
+            body_text = f"Here is your {res_label} sample for *{m_lbl} {lvl_code}* ({used_count}/{max_s}).\n{reassure}\n{anchor}"
+        btns = [("act_buy_now", "Yes, send RIP"[:20])]
+        if offer_pad:
+            btns.append(("act_pay_after_delivery", "Verify before paying"[:20]))
+        btns.append(("act_help_human", "Talk to Mme Ilhem"))
     else:
+        reassure = "تفتح على الهاتف والكمبيوتر (Word .docx قابل للتعديل والإرسال مباشرة للطباعة)، مع التدرجات والفروض حسب المستوى."
+        anchor = f"الحقيبة السنوية الكاملة : *{item['price_dzd']} دج* (أقل من 6 دج يومياً لتوفير ساعتين كل مساء). هل أرسل لك رقم BaridiMob / CCP الآن؟"
         if limit_reached:
-            body_text = f"لقد استلمت بالفعل العينات المجانية ({max_s}/{max_s}). الحقيبة الكاملة لـ *{m_lbl} {lvl_code}* ({res_label} بصيغة Word قابلة للتعديل) متوفرة بسعر *{item['price_dzd']} دج*."
+            body_text = f"استلمت العينات المجانية ({max_s}/{max_s}). {anchor}"
         else:
-            body_text = f"إليك نموذجاً من {res_label} (*{m_lbl} {lvl_code}*) بصيغة Word (.docx) قابلة للتعديل ({used_count}/{max_s}).\nأخبرني برأيك! السعر الكامل للحقيبة هو *{item['price_dzd']} دج*."
-        btns = [("act_buy_now", f"طلب ({item['price_dzd']} دج)"[:20]), ("act_help_human", "التحدث مع إلهام")]
+            body_text = f"إليك عينة {res_label} (*{m_lbl} {lvl_code}*، {used_count}/{max_s}).\n{reassure}\n{anchor}"
+        btns = [("act_buy_now", "نعم، أرسل RIP"[:20])]
+        if offer_pad:
+            btns.append(("act_pay_after_delivery", "معاينة قبل الدفع"[:20]))
+        btns.append(("act_help_human", "التحدث مع إلهام"))
     await wa.send_reply_buttons(
         conv_id, body_text, btns,
         attachment_url=preview_url, attachment_type="file" if preview_url else None, attachment_name=preview_name if preview_url else None,
@@ -4800,20 +5585,73 @@ async def send_payment_instructions(phone: str, conv_id: str, cart: List[Dict[st
     sess = db.get_session(phone, conv_id)
     l = lang if lang in ("ar", "fr", "en") else sess.get("lang", "ar")
     _, discount, total_dzd = compute_cart_pricing(cart, sess.get("flash_discount_active", 0))
+
+    # Mode Simulation avec paiement désactivé -> validation immédiate et demande d'email pour livraison ZIP
+    if _SIM_CAPTURE_VAR.get() is not None and _SIM_BYPASS_PAYMENT_VAR.get():
+        saved_email = extract_and_fix_email(str(sess.get("email") or "")) or ""
+        order_id = db.create_order(
+            phone, conv_id, saved_email, cart, 0, "PAID_SIMULATION",
+            "", f"sim_{uuid.uuid4().hex[:10]}", f"SIM-{int(time.time())}",
+            {"simulation": True, "bypass_payment": True},
+        )
+        if saved_email:
+            await finalize_clone_delivery_for_order(order_id, saved_email)
+            return
+        db.update_session(phone, state="PAID_WAIT_EMAIL", cart=cart, draft_item={}, pending_order_id=order_id, conversation_id=conv_id, lang=l)
+        sim_msg = {
+            "fr": f"[Mode Simulation — Paiement désactivé] Commande #{order_id} validée sans paiement.\nEnvoyez votre adresse email pour recevoir le pack en fichier .zip par mail.",
+            "en": f"[Simulation Mode — Payment disabled] Order #{order_id} confirmed without payment.\nSend your email address to receive the .zip pack by email.",
+            "ar": f"[وضع المحاكاة — الدفع معطّل] تم تأكيد الطلب #{order_id} بدون دفع.\nأرسل بريدك الإلكتروني الآن لاستلام الحقيبة بصيغة .zip عبر البريد.",
+        }.get(l)
+        await wa.send_text(conv_id, sim_msg)
+        return
+
     db.update_session(phone, state="WAIT_RECEIPT", cart=cart, draft_item={}, conversation_id=conv_id, lang=l)
+    if _SIM_CAPTURE_VAR.get() is None:
+        try:
+            sp_imgs = await asyncio.to_thread(drive_service.list_social_proof_images)
+            if sp_imgs:
+                pick = random.choice(sp_imgs)
+                sp_bytes, _ = await asyncio.to_thread(drive_service._download_drive_file_bytes, pick["id"], pick.get("mimeType", ""))
+                if sp_bytes:
+                    sp_url = await wa.upload_bytes_to_zernio(sp_bytes, pick.get("name", "avis.jpg"), pick.get("mimeType", "image/jpeg"))
+                    if sp_url:
+                        await wa._post_message(conv_id, {"message": "", "attachmentUrl": sp_url, "attachmentType": "image"})
+        except Exception:
+            pass
+
+    raw_rip = re.sub(r"\s+", "", str(Config.CCP_RIP or "")).strip()
+    if raw_rip:
+        await wa._post_message(conv_id, {"message": raw_rip, "linkPreview": False})
+
     prefix = f"{banner}\n\n" if banner else ""
     if l == "fr":
-        email_note = f"Votre email enregistré : `{sess['email']}`"if sess.get("email") else "*Écrivez votre adresse Gmail* pour activer l'accès Éditeur sur votre dossier personnel."
-        txt = f"{prefix} *Dernière étape — Paiement & création de votre dossier ({total_dzd} DZD)*\n\n{format_payment_box_ar(total_dzd, discount, lang='fr')}\n\n*Envoyez la photo ou le PDF du reçu ici.*\n{email_note}"
-        btns = [("act_view_cart", "Modifier panier"), ("act_help_human", "🆘 Aide")]
+        txt = (
+            f"{prefix}*3 façons simples de régler ({total_dzd} DA) :*\n"
+            f"1. *BaridiMob* : copiez le RIP ci-dessus et envoyez la capture ici.\n"
+            f"2. *Bureau de Poste (CCP {Config.CCP_COMPTE})* : envoyez la photo du reçu.\n"
+            f"3. *Via un proche ou collègue* ayant BaridiMob si vous n'avez pas de solde ce soir.\n"
+            f"Dès réception du reçu + votre email, livraison Drive + fichier .zip en 2 minutes."
+        )
+        btns = [("act_pay_after_delivery", "Vérifier avant payer"[:20]), ("act_help_human", "Aide")]
     elif l == "en":
-        email_note = f"Saved email: `{sess['email']}`"if sess.get("email") else "*Send your Gmail address* to enable Editor access on your personal Drive folder."
-        txt = f"{prefix} *Final step — Payment & folder delivery ({total_dzd} DZD)*\n\n{format_payment_box_ar(total_dzd, discount, lang='en')}\n\n*Send a photo or PDF of your payment receipt here.*\n{email_note}"
-        btns = [("act_view_cart", "Edit cart"), ("act_help_human", "🆘 Help")]
+        txt = (
+            f"{prefix}*3 easy ways to pay ({total_dzd} DA):*\n"
+            f"1. *BaridiMob*: copy the RIP above and send the screenshot here.\n"
+            f"2. *Post Office (CCP {Config.CCP_COMPTE})*: send a photo of the receipt.\n"
+            f"3. *Via a colleague or family member* with BaridiMob if you don't have balance tonight.\n"
+            f"Once confirmed with your email, Drive + .zip delivery within 2 minutes."
+        )
+        btns = [("act_pay_after_delivery", "Verify before paying"[:20]), ("act_help_human", "Help")]
     else:
-        email_note = f"بريدك المحفوظ للمجلد : `{sess['email']}`"if sess.get("email") else "*اكتب بريدك Gmail* لتفعيل صلاحية التعديل على نسختك الخاصة من المجلد."
-        txt = f"{prefix} *الخطوة الأخيرة — الدفع وإنشاء مجلدك الخاص ({total_dzd} دج)*\n\n{format_payment_box_ar(total_dzd, discount, lang='ar')}\n\n*أرسل صورة أو ملف PDF لوصل الدفع هنا مباشرة.*\n{email_note}"
-        btns = [("act_view_cart", "تعديل السلة"), ("act_help_human", "🆘 مساعدة")]
+        txt = (
+            f"{prefix}*3 طرق سهلة للدفع ({total_dzd} دج) :*\n"
+            f"1. *BaridiMob* : انسخ الرقم أعلاه وأرسل لقطة شاشة للوصل هنا.\n"
+            f"2. *مكتب البريد (CCP {Config.CCP_COMPTE})* : أرسل صورة الوصل.\n"
+            f"3. *عبر زميل أو قريب* يملك BaridiMob إذا لم يكن لديك رصيد الآن.\n"
+            f"فور تأكيد الوصل مع بريدك الإلكتروني، يصلك ملف Drive + ملف .zip في دقيقتين."
+        )
+        btns = [("act_pay_after_delivery", "معاينة قبل الدفع"[:20]), ("act_help_human", "مساعدة")]
     await wa.send_reply_buttons(conv_id, txt, btns)
 
 
@@ -4862,37 +5700,151 @@ async def re_prompt_current_step_buttons(phone: str, conv_id: str, session: Dict
 # ==============================================================================
 # 9. LIVRAISON CLONAGE DRIVE + VISION REÇU + SAV IA
 # ==============================================================================
+
+async def finalize_pad_readonly_delivery_for_order(order_id: int, client_email: str) -> None:
+    """
+    Pay After Delivery (Lecture Seule révocable) :
+    Crée le dossier Drive en LECTURE SEULE (sans téléchargement/copie, sans ZIP)
+    pour permettre la révocation immédiate en cas de non-paiement, ou le passage en Éditeur + ZIP dès réception du reçu.
+    """
+    order = db.get_order(order_id)
+    if not order:
+        return
+    phone = order["phone"]
+    sess = db.get_session(phone)
+    conv_id = order["conversation_id"] or sess.get("conversation_id", "")
+    l = sess.get("lang", "fr")
+    cart = order["cart"]
+    db.update_order_email(order_id, client_email)
+
+    folder_id, folder_url, cloned_files = await asyncio.to_thread(
+        drive_service.clone_pack_folder_for_client, order_id, phone, client_email, cart, True
+    )
+    if not folder_id:
+        msg = {
+            "fr": f"Votre demande d'aperçu lecture seule (#{order_id}) est enregistrée pour `{client_email}`. Votre lien Drive arrive dans un instant.",
+            "en": f"Your read-only preview request (#{order_id}) is saved for `{client_email}`. Your Drive link is on the way.",
+            "ar": f"تم تسجيل طلب المعاينة للطلب #{order_id} على بريدك `{client_email}`. سيصلك رابط Drive خلال لحظات.",
+        }.get(l)
+        await wa.send_text(conv_id, msg)
+        return
+
+    db.update_order_status(order_id, "PAD_PREVIEW_SENT", cloned_folder_id=folder_id, cloned_folder_url=folder_url, cloned_files=cloned_files, phone=phone)
+    db.update_session(phone, state="WAIT_RECEIPT", pending_order_id=order_id, email=client_email, conversation_id=conv_id, lang=l)
+
+    _, _, total_dzd = compute_cart_pricing(cart, sess.get("flash_discount_active", 0))
+    raw_rip = re.sub(r"\s+", "", str(Config.CCP_RIP or "")).strip()
+    msg = {
+        "fr": (
+            f"Voici votre accès *lecture seule* sur Google Drive pour vérifier le pack (commande #{order_id}) :\n{folder_url}\n\n"
+            f"Dès réception de votre reçu BaridiMob/CCP ({total_dzd} DA — RIP `{raw_rip}`), nous débloquons immédiatement le mode Éditeur + l'envoi du .zip par email."
+        ),
+        "en": (
+            f"Here is your *read-only* Google Drive preview to inspect the full pack (Order #{order_id}):\n{folder_url}\n\n"
+            f"Once you send your BaridiMob/CCP receipt ({total_dzd} DA — RIP `{raw_rip}`), we immediately unlock full Editor access + email the downloadable .zip."
+        ),
+        "ar": (
+            f"إليك رابط المعاينة *للقراءة فقط* على Google Drive للتحقق من كامل الحقيبة (الطلب #{order_id}) :\n{folder_url}\n\n"
+            f"فور إرسال وصل BaridiMob/CCP ({total_dzd} دج — RIP `{raw_rip}`), يتم تفعيل صلاحية التعديل الكاملة وإرسال ملف .zip عبر البريد فوراً."
+        ),
+    }.get(l)
+    await wa.send_text(conv_id, msg)
+
 async def finalize_clone_delivery_for_order(order_id: int, client_email: str) -> None:
     order = db.get_order(order_id)
     if not order or order["status"] == "DELIVERED":
         return
     phone = order["phone"]
-    conv_id = order["conversation_id"] or db.get_session(phone).get("conversation_id", "")
+    sess = db.get_session(phone)
+    conv_id = order["conversation_id"] or sess.get("conversation_id", "")
+    l = sess.get("lang", "fr")
     cart = order["cart"]
     db.update_order_email(order_id, client_email)
 
-    folder_id, folder_url, cloned_files = await asyncio.to_thread(
-        drive_service.clone_pack_folder_for_client, order_id, phone, client_email, cart
+    if order.get("status") == "PAD_PREVIEW_SENT" and order.get("cloned_folder_id"):
+        folder_id = order["cloned_folder_id"]
+        folder_url = order.get("cloned_folder_url") or f"https://drive.google.com/drive/folders/{folder_id}"
+        cloned_files = list(order.get("cloned_files") or [])
+        await asyncio.to_thread(drive_service.unlock_and_upgrade_to_editor, folder_id, client_email, cloned_files)
+    else:
+        folder_id, folder_url, cloned_files = await asyncio.to_thread(
+            drive_service.clone_pack_folder_for_client, order_id, phone, client_email, cart, False
+        )
+    zip_bytes, zip_filename, zip_download_url, zipped_count, zip_size_mb = await asyncio.to_thread(
+        drive_service.build_order_zip_archive, order_id, cloned_files, cart, folder_id
     )
-    if not folder_id:
-        await wa.send_text(conv_id, f"تم تأكيد الدفع #{order_id} وحفظ بريدك `{client_email}`. سيقوم المشرف بتفعيل رابط مجلدك خلال لحظات.")
+
+    if not folder_id and zipped_count == 0:
+        if l == "fr":
+            await wa.send_text(conv_id, f"Commande #{order_id} confirmée et email `{client_email}` enregistré. Mme Ilhem finalise votre envoi dans quelques instants.")
+        elif l == "en":
+            await wa.send_text(conv_id, f"Order #{order_id} confirmed and email `{client_email}` saved. Mme Ilhem will send your pack shortly.")
+        else:
+            await wa.send_text(conv_id, f"تم تأكيد الطلب #{order_id} وحفظ بريدك `{client_email}`. سيقوم المشرف بإرسال حقيبتك خلال لحظات.")
         admin_conv = db.get_admin_conversation_id()
-        if admin_conv:
-            await wa.send_text(admin_conv, f"فشل النسخ الآلي للطلب #{order_id} ({client_email} / +{phone}).")
+        if admin_conv and _SIM_CAPTURE_VAR.get() is None:
+            await wa.send_text(admin_conv, f"Livraison auto incomplète pour la commande #{order_id} ({client_email} / +{phone}).")
         return
 
     db.update_order_status(order_id, "DELIVERED", cloned_folder_id=folder_id, cloned_folder_url=folder_url, cloned_files=cloned_files, phone=phone)
     db.update_session(phone, state="WELCOME", draft_item={}, cart=[], email=client_email, pending_order_id=0, flash_discount_active=0, conversation_id=conv_id)
 
-    await asyncio.to_thread(drive_service.send_delivery_email_with_clone_link, client_email, order_id, folder_url, cart, len(cloned_files))
-    await wa.send_reply_buttons(
-        conv_id,
-        f"*تم تأكيد الدفع وإنشاء نسختك الخاصة (الطلب #{order_id}) !*\n\n"
-        f"*رابط مجلدك الخاص ({len(cloned_files)} ملف) :*\n{folder_url}\n\n"
-        f"تم تفعيل صلاحية *التعديل (Éditeur)* على بريدك : `{client_email}`.\n"
-        f"لتعديل أي اسم أو مؤسسة أو نص داخل ملفاتك تلقائياً، اضغط *خدمة العملاء* :",
-        [("act_open_support", "خدمة العملاء/تعديل"), ("act_add_more", "القائمة الرئيسية")],
+    mail_ok, mail_detail = await asyncio.to_thread(
+        drive_service.send_delivery_email_with_clone_link,
+        client_email, order_id, folder_url, cart, max(len(cloned_files), zipped_count),
+        zip_bytes, zip_filename, zip_download_url, l,
     )
+
+    zip_line_fr = (
+        f"Archive *{zip_filename}* ({zip_size_mb} Mo) envoyée en pièce jointe à `{client_email}`."
+        if (mail_ok and zip_bytes) else (
+            f"Lien de téléchargement ZIP ({zip_size_mb} Mo) envoyé à `{client_email}` : {zip_download_url}"
+            if (mail_ok and zip_download_url) else (
+                f"Email envoyé à `{client_email}`."
+                if mail_ok else f"Archive prête ({zip_filename}, {zip_size_mb} Mo) — email non envoyé ({mail_detail})."
+            )
+        )
+    )
+    drive_line_fr = f"\nDossier Google Drive : {folder_url}" if folder_url else ""
+
+    if l == "fr":
+        await wa.send_reply_buttons(
+            conv_id,
+            f"*Commande #{order_id} livrée.*\n\n{zip_line_fr}{drive_line_fr}\n\nSi vous souhaitez personnaliser vos fiches (nom, établissement), cliquez sur *Support / Personnalisation*.",
+            [("act_open_support", "Support / Modif"), ("act_add_more", "Menu")],
+        )
+    elif l == "en":
+        drive_line_en = f"\nGoogle Drive folder: {folder_url}" if folder_url else ""
+        zip_line_en = (
+            f"Archive *{zip_filename}* ({zip_size_mb} MB) emailed as an attachment to `{client_email}`."
+            if (mail_ok and zip_bytes) else (
+                f"Direct ZIP download link ({zip_size_mb} MB) emailed to `{client_email}`: {zip_download_url}"
+                if (mail_ok and zip_download_url) else (
+                    f"Delivery email sent to `{client_email}`." if mail_ok else f"Archive ready ({zip_filename}) — email not sent ({mail_detail})."
+                )
+            )
+        )
+        await wa.send_reply_buttons(
+            conv_id,
+            f"*Order #{order_id} delivered.*\n\n{zip_line_en}{drive_line_en}",
+            [("act_open_support", "Support / Edit"), ("act_add_more", "Menu")],
+        )
+    else:
+        drive_line_ar = f"\nرابط مجلدك على Drive : {folder_url}" if folder_url else ""
+        zip_line_ar = (
+            f"تم إرسال الملف المضغوط *{zip_filename}* ({zip_size_mb} Mo) مباشرة إلى بريدك `{client_email}`."
+            if (mail_ok and zip_bytes) else (
+                f"تم إرسال رابط تحميل الملف المضغوط (.zip) إلى `{client_email}` : {zip_download_url}"
+                if (mail_ok and zip_download_url) else (
+                    f"تم الإرسال إلى بريدك `{client_email}`." if mail_ok else f"الملف المضغوط جاهز ({zip_filename}) — تعذر إرسال البريد ({mail_detail})."
+                )
+            )
+        )
+        await wa.send_reply_buttons(
+            conv_id,
+            f"*تم تسليم طلبك #{order_id}.*\n\n{zip_line_ar}{drive_line_ar}",
+            [("act_open_support", "خدمة العملاء/تعديل"), ("act_add_more", "القائمة الرئيسية")],
+        )
 
 
 async def trigger_post_payment_flow(order_id: int) -> None:
@@ -5011,21 +5963,73 @@ async def handle_support_message(phone: str, conv_id: str, client_text: str) -> 
 
 
 async def execute_relance_for_session(sess: Dict[str, Any], stage: int) -> None:
+    """Rule 03/04/05: Relance 2 vagues (2h friction check + 16h / 20h30 DZ Pay-After-Delivery), multilingue, 0 emoji, <=320 chars."""
     phone, conv_id = sess["phone"], sess.get("conversation_id", "")
     if not conv_id:
         return
     draft, cart = sess.get("draft_item", {}), sess.get("cart", [])
+    l = sess.get("lang", "fr")
+    state = sess.get("state", "")
     db.mark_relance_stage_sent(phone, stage)
     active = cart if cart else ([draft] if draft.get("sku") else [])
     if not active:
         return
-    pack_desc = f"*{active[0].get('matiere_label', '')} ({active[0].get('annee_label', '')})*"
-    _, discount, total_net = compute_cart_pricing(active, sess.get("flash_discount_active", 0))
+    m_lbl = get_subject_label(active[0].get("matiere_id", ""), l) if active[0].get("matiere_id") else active[0].get("matiere_label", "")
+    lvl = active[0].get("level_code") or active[0].get("annee_label", "")
+    pack_desc = f"*{m_lbl} {lvl}*".strip()
+    _, _, total_net = compute_cart_pricing(active, sess.get("flash_discount_active", 0))
+
+    if state == "WAIT_RECEIPT":
+        if stage == 1:
+            msg = {
+                "fr": f"Bonjour ! Avez-vous besoin d'aide pour le paiement BaridiMob ou au Bureau de Poste pour votre pack {pack_desc} ?",
+                "en": f"Hi! Do you need any help completing your BaridiMob or post-office payment for your {pack_desc} pack?",
+                "ar": f"مرحباً! هل تحتاجون إلى مساعدة لإتمام الدفع عبر BaridiMob أو مكتب البريد لحقيبة {pack_desc}؟",
+            }.get(l)
+            btns = {
+                "fr": [("act_pay_after_delivery", "Payer après livraison"[:20]), ("act_help_human", "Aide paiement")],
+                "en": [("act_pay_after_delivery", "Pay after delivery"), ("act_help_human", "Payment help")],
+                "ar": [("act_pay_after_delivery", "الدفع بعد الاستلام"), ("act_help_human", "مساعدة في الدفع")],
+            }.get(l)
+            await wa.send_reply_buttons(conv_id, msg, btns)
+        elif stage == 2:
+            msg = {
+                "fr": f"Pour vous rassurer, nous proposons le *paiement après livraison* sur votre pack {pack_desc} ({total_net} DZD) : vous recevez et vérifiez d'abord vos fichiers Word.",
+                "en": f"For complete peace of mind, we offer *Pay After Delivery* on your {pack_desc} pack ({total_net} DZD): you receive and verify your Word files first.",
+                "ar": f"لراحتكم التامة، نوفر لكم خيار *الدفع بعد الاستلام* لحقيبة {pack_desc} ({total_net} دج) : تستلمون الملفات وتتحققون منها أولاً.",
+            }.get(l)
+            btns = {
+                "fr": [("act_pay_after_delivery", "Recevoir d'abord"), ("act_help_human", "Parler à Mme Ilhem")],
+                "en": [("act_pay_after_delivery", "Receive first"), ("act_help_human", "Talk to Mme Ilhem")],
+                "ar": [("act_pay_after_delivery", "استلام الحقيبة أولاً"), ("act_help_human", "التحدث مع إلهام")],
+            }.get(l)
+            await wa.send_reply_buttons(conv_id, msg, btns)
+        return
+
     if stage == 1:
-        await wa.send_reply_buttons(conv_id, f"مجلدك الخاص لـ {pack_desc} جاهز للتفعيل الفوري!\n\n{format_payment_box_ar(total_net, discount)}\n\nأرسل الوصل (صورة أو PDF) + بريدك Gmail هنا :", [("act_buy_now", f"الدفع ({total_net}دج)"[:20]), ("act_edit_supps", "إضافات"), ("act_help_human", "🆘 مساعدة")])
+        msg = {
+            "fr": f"Avez-vous pu ouvrir l'échantillon {pack_desc} sur votre téléphone ou PC ? Le pack complet est prêt ({total_net} DZD).",
+            "en": f"Were you able to open the {pack_desc} sample on your phone or PC? The complete pack is ready ({total_net} DZD).",
+            "ar": f"هل تمكنتم من فتح عينة {pack_desc} على الهاتف أو الحاسوب؟ الحقيبة الكاملة جاهزة ({total_net} دج).",
+        }.get(l)
+        btns = {
+            "fr": [("act_buy_now", f"Commander ({total_net} DZD)"[:20]), ("act_pay_after_delivery", "Payer après livraison"[:20])],
+            "en": [("act_buy_now", f"Order ({total_net} DZD)"[:20]), ("act_pay_after_delivery", "Pay after delivery")],
+            "ar": [("act_buy_now", f"طلب ({total_net} دج)"[:20]), ("act_pay_after_delivery", "الدفع بعد الاستلام")],
+        }.get(l)
+        await wa.send_reply_buttons(conv_id, msg, btns)
     elif stage == 2:
-        disc_total = int(round(total_net * (1.0 - Config.RELANCE_FLASH_DISCOUNT_PCT / 100.0), -1))
-        await wa.send_reply_buttons(conv_id, f"*تخفيض فوري -{Config.RELANCE_FLASH_DISCOUNT_PCT}% قبل انتهاء الحجز!*\nاحصل على مجلد {pack_desc} بـ *{disc_total} دج فقط* بدلاً من ~{total_net} دج~ :", [("act_claim_flash_discount", f"تفعيل ({disc_total}دج)"[:20]), ("act_help_human", "🆘 سؤال")])
+        msg = {
+            "fr": f"Votre pack {pack_desc} ({total_net} DZD) est disponible avec *paiement après livraison* : vous vérifiez vos fiches Word avant de régler.",
+            "en": f"Your {pack_desc} pack ({total_net} DZD) is available with *Pay After Delivery*: verify your editable Word files first before paying.",
+            "ar": f"حقيبة {pack_desc} ({total_net} دج) متوفرة مع خيار *الدفع بعد الاستلام* : تتحققون من ملفات Word أولاً قبل الدفع.",
+        }.get(l)
+        btns = {
+            "fr": [("act_pay_after_delivery", "Payer après livraison"[:20]), ("act_help_human", "Parler à Mme Ilhem")],
+            "en": [("act_pay_after_delivery", "Pay after delivery"), ("act_help_human", "Talk to Mme Ilhem")],
+            "ar": [("act_pay_after_delivery", "الدفع بعد الاستلام"), ("act_help_human", "التحدث مع إلهام")],
+        }.get(l)
+        await wa.send_reply_buttons(conv_id, msg, btns)
 
 
 # ==============================================================================
@@ -5149,6 +6153,8 @@ def _detect_followup_topic(text_body: str) -> Optional[str]:
         return "exams"
     if re.search(r"(prix|tarif|combien|co[uû]t|price|how much|chhal|بكم|شحال|السعر|سعر|ثمن)", t):
         return "price"
+    if re.search(r"(n'?aime pas|pas top|pas bon|trop long|trop court|mise en page|canevas|pr[ée]sentation|sur[- ]?mesure|personnalis|autre mod[èe]le|changer le format|format|لا يعجبني|ما عجبنيش|الشكل|النموذج|تخصيص|حسب الطلب)", t) and not re.search(r"(word|docx)", t):
+        return "custom_format"
     if re.search(r"(word|docx|modifi|edit|تعديل|وورد|قابل)", t):
         return "format"
     if re.search(r"(td|tp|atelier|rem[ée]diation|exercic|أعمال موجهة|معالجة|تمارين)", t):
@@ -5206,6 +6212,33 @@ def _build_contextual_followup_reply(topic: str, draft: Dict[str, Any], lang: st
             lead = f"بالنسبة لـ *{ctx_name}*، " if ctx_name else ""
             txt = f"{lead}سعر الحقيبة السنوية الكاملة هو *{year_p} دج* (ملفات Word قابلة للتعديل في مجلد Google Drive خاص بك)، ويمكن إضافة الفروض والاختبارات بـ +{addon_p} دج."
             btns = [("act_buy_now", f"شراء ({year_p} دج)"[:20]), ("act_help_human", "التحدث مع إلهام")]
+        return txt, btns
+
+    if topic == "custom_format":
+        if lang == "fr":
+            lead = f"Pour *{ctx_name}*, " if ctx_name else ""
+            txt = (
+                f"Je comprends tout à fait. {lead}nous proposons aussi du *sur-mesure* : "
+                "vous pouvez nous envoyer le modèle ou le canevas demandé par votre inspecteur (photo ou Word), "
+                "et nous adaptons toutes vos fiches à votre format exact. Souhaitez-vous voir un autre échantillon ou en discuter avec Mme Ilhem ?"
+            )
+            btns = [("act_help_human", "Demander sur-mesure"), ("act_another_sample", "Autre échantillon")]
+        elif lang == "en":
+            lead = f"For *{ctx_name}*, " if ctx_name else ""
+            txt = (
+                f"I completely understand. {lead}we also offer *custom formatting*: "
+                "send us your preferred template or inspector layout (photo or Word), and we will adapt all your lesson plans to match it. "
+                "Would you like another sample or to arrange a custom pack with Mme Ilhem?"
+            )
+            btns = [("act_help_human", "Request custom pack"), ("act_another_sample", "Another sample")]
+        else:
+            lead = f"بالنسبة لـ *{ctx_name}*، " if ctx_name else ""
+            txt = (
+                f"أتفهم ذلك تماماً. {lead}نوفّر أيضاً خدمة *التصميم حسب الطلب (sur-mesure)* : "
+                "يمكنك إرسال النموذج المعتمد لديك أو من طرف مفتش المادة، وسنعدّل لك جميع المذكرات وفق نفس القالب. "
+                "هل تود رؤية نموذج آخر أم التنسيق مباشرة مع الأستاذة إلهام؟"
+            )
+            btns = [("act_help_human", "طلب تصميم خاص"), ("act_another_sample", "نموذج آخر")]
         return txt, btns
 
     if topic == "format":
@@ -5328,8 +6361,9 @@ def _matches_trigger_keywords(text_body: str, keywords: List[str]) -> bool:
 
 
 async def _trigger_human_handoff(phone: str, conv_id: str, state: str, text_body: str, cfg: Dict[str, Any], lang: str = "ar") -> None:
-    pause_h = float(cfg.get("human_pause_hours", 24))
-    db.mute_phone(phone, hours=pause_h, human_requested=True, note=text_body)
+    if _SIM_CAPTURE_VAR.get() is None:
+        pause_h = float(cfg.get("human_pause_hours", 24))
+        db.mute_phone(phone, hours=pause_h, human_requested=True, note=text_body)
     handoff_msg = {
         "fr": "Votre demande a bien été transmise à *Madame Ilhem BOUCHERIT*. Le bot est mis en pause sur cette conversation afin qu'elle vous réponde personnellement.",
         "en": "Your message has been forwarded directly to *Madame Ilhem BOUCHERIT*. Automated replies are paused so she can answer you personally.",
@@ -5387,6 +6421,21 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
             and target_phone
         ):
             db.mute_phone(target_phone, hours=float(cfg.get("human_pause_hours", 24)), note="Réponse manuelle")
+            # Auto-apprentissage passif : capturer la vraie réponse humaine de Mme Ilhem face à la dernière question du prof
+            raw_manual_reply = str(message.get("text") or "").strip()
+            if len(raw_manual_reply) >= 8:
+                prev_sess = db.get_session(target_phone, conv_id)
+                last_q = str(prev_sess.get("last_user_text") or "").strip()
+                if len(last_q) >= 3:
+                    db.save_learning_item({
+                        "kind": "manual_pair",
+                        "status": "pending",
+                        "source": "human_reply_whatsapp",
+                        "question": last_q,
+                        "ideal_reply": raw_manual_reply,
+                        "error_type": "human_takeover",
+                        "lang": detect_user_language(last_q, prev_sess.get("lang", "fr")),
+                    })
         return
 
     if not phone or not conv_id:
@@ -5443,6 +6492,17 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
             res = await asyncio.to_thread(drive_service.index_fiches_finales_folder)
             await wa.send_text(conv_id, f"Indexation Firestore: `{res['status']}`— *{res.get('indexed_files', 0)} fichiers*")
             return
+        if text_body.lower().startswith("/revoke "):
+            oid_str = text_body.split(None, 1)[1].strip().lstrip("#")
+            if oid_str.isdigit():
+                ord_obj = db.get_order(int(oid_str))
+                if ord_obj and ord_obj.get("cloned_folder_id"):
+                    ok_rev = await asyncio.to_thread(drive_service.revoke_drive_access, ord_obj["cloned_folder_id"], "", ord_obj.get("email", ""))
+                    db.update_order_status(int(oid_str), "PAD_REVOKED")
+                    await wa.send_text(conv_id, f"Accès Drive commande #{oid_str} ({ord_obj.get('email', '')}) : {'révoqué' if ok_rev else 'échec révocation'}.")
+                else:
+                    await wa.send_text(conv_id, f"Commande #{oid_str} introuvable ou sans dossier Drive.")
+                return
         if text_body.lower().startswith("/relance"):
             due_list = db.get_sessions_due_for_relance(force_all=True)
             for sess, stg in due_list:
@@ -5474,27 +6534,55 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         return
 
     # ---------- A2. GARDE-FOUS PANEL (ON/OFF, BLACKLIST, PAUSE HUMAINE, MODE MOTS-CLÉS) ----------
-    if not cfg.get("bot_enabled", True):
+    in_sim = _SIM_CAPTURE_VAR.get() is not None
+    if not in_sim and not cfg.get("bot_enabled", True):
         return
-    if phone in set(cfg.get("blacklist_phones") or []):
+    if not in_sim and phone in set(cfg.get("blacklist_phones") or []):
+        return
+
+    # Rule 01: Filtre d'exclusion Coexistence (denylist personnelle env + panel_config)
+    env_deny = {_normalize_phone(p) for p in (Config.PERSONAL_CONTACT_DENYLIST or "").split(",") if p.strip()}
+    cfg_deny = {_normalize_phone(p) for p in (cfg.get("personal_denylist") or cfg.get("blacklist_phones") or []) if str(p).strip()}
+    if phone in (env_deny | cfg_deny) and _SIM_CAPTURE_VAR.get() is None:
         return
 
     session = db.get_session(phone, conv_id)
     now = int(time.time())
-    user_lang = detect_user_language(text_body, fallback=session.get("lang", "ar")) if text_body else session.get("lang", "ar")
-    session["lang"] = user_lang
-    if text_body:
-        db.update_session(phone, conversation_id=conv_id, reset_reminder=False, last_user_text=text_body, lang=user_lang)
+    state, draft, cart = session["state"], session["draft_item"], session["cart"]
 
-    # Si conversation en pause humaine (Madame Ilhem a pris la main), silence total sauf commande explicite "menu"
+    # Rule 07: Transcription Whisper en amont pour les notes vocales avant détection de langue & routage
+    if attachments and not text_body:
+        first_att = attachments[0]
+        att_type = str(first_att.get("type") or "").lower()
+        att_url = str(first_att.get("url") or "")
+        att_name = str(first_att.get("filename") or first_att.get("name") or "").lower()
+        is_audio = att_type in ("audio", "voice", "ptt") or att_name.endswith((".ogg", ".opus", ".mp3", ".m4a", ".wav", ".aac"))
+        if is_audio and att_url:
+            audio_bytes, mime = await wa.download_attachment_bytes(att_url, conv_id, platform_msg_id, 0)
+            if audio_bytes:
+                transcript = await ai_assistant._transcribe_audio_with_groq(audio_bytes, mime)
+                del audio_bytes
+                gc.collect()
+                if transcript:
+                    text_body = transcript.strip()
+                    attachments = []
+
+    # Rule 02: Verrouiller la langue sur le dernier message substantiel, PAS sur le CTA français par défaut de Meta
+    is_meta_cta = _is_meta_default_cta(text_body)
+    if text_body and not is_meta_cta:
+        user_lang = detect_user_language(text_body, fallback=session.get("lang", "fr"))
+        session["lang"] = user_lang
+        db.update_session(phone, conversation_id=conv_id, reset_reminder=False, last_user_text=text_body, lang=user_lang)
+    else:
+        user_lang = session.get("lang") or (detect_user_language(text_body, fallback="fr") if text_body else "fr")
+        if text_body:
+            db.update_session(phone, conversation_id=conv_id, reset_reminder=False, last_user_text=text_body)
+
     if int(session.get("muted_until", 0)) > now:
         if text_body.lower() not in {"menu", "القائمة", "/menu"} and clicked_id not in ("act_new_search", "act_open_menu"):
             return
         db.unmute_phone(phone)
 
-    state, draft, cart = session["state"], session["draft_item"], session["cart"]
-
-    # Détection automatique de la matière/cycle/niveau mentionnés par la pub (texte OU referral Click-to-WhatsApp)
     referral_text = extract_referral_text(payload, data, message, metadata)
     ad_intent = (
         detect_ad_intent(text_body, cfg, referral_text=referral_text)
@@ -5502,7 +6590,7 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         else {"matiere_id": None, "cycle_id": None, "annee_id": None, "is_active": False, "source": ""}
     )
 
-    # Résolution déterministe avant tout appel IA (corrige la boucle "cycle secondaire" & détecte demande humain)
+    # Pas d'escalade humaine automatique : le bot gère 100% du closing sauf demande explicite du client (act_help_human)
     if not clicked_id and text_body:
         inferred_id = _resolve_deterministic_action(text_body, state)
         if inferred_id == "act_help_human":
@@ -5510,19 +6598,51 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         elif inferred_id and not ad_intent.get("matiere_id") and not ad_intent.get("annee_id"):
             clicked_id = inferred_id
 
-    # Demande explicite de parler directement à Madame Ilhem BOUCHERIT (prioritaire à toute étape)
     if clicked_id == "act_help_human":
         await _trigger_human_handoff(phone, conv_id, state, text_body, cfg, lang=user_lang)
         return
 
-    # Filtre anti-contacts personnels (mode keywords_only) — salutation, pub détectée ou referral CTWA passent
+    # Pay After Delivery -> Livraison Google Drive en LECTURE SEULE révocable (0 escalade humaine)
+    if clicked_id == "act_pay_after_delivery":
+        active_cart = cart if cart else ([draft] if draft.get("sku") else [])
+        saved_email = extract_and_fix_email(str(session.get("email") or "")) or ""
+        _, _, tot_dzd = compute_cart_pricing(active_cart, session.get("flash_discount_active", 0)) if active_cart else (0, 0, 0)
+        order_id = db.create_order(
+            phone, conv_id, saved_email, active_cart, tot_dzd, "PAD_WAIT_EMAIL",
+            "", f"pad_{uuid.uuid4().hex[:10]}", f"PAD-{int(time.time())}",
+            {"pay_after_delivery": True, "read_only": True},
+        )
+        if saved_email and active_cart:
+            await finalize_pad_readonly_delivery_for_order(order_id, saved_email)
+            return
+        db.update_session(phone, state="PAD_WAIT_EMAIL", cart=active_cart, draft_item={}, pending_order_id=order_id, conversation_id=conv_id, lang=user_lang)
+        pad_msg = {
+            "fr": "Parfait. Pour vérifier le pack complet en *lecture seule* sur Google Drive avant de payer, envoyez simplement votre adresse Gmail ici.",
+            "en": "Great. To inspect the full pack in *read-only* mode on Google Drive before paying, just send your Gmail address here.",
+            "ar": "ممتاز. لمعاينة الحقيبة الكاملة في وضع *القراءة فقط* على Google Drive قبل الدفع، أرسل بريدك Gmail هنا مباشرة.",
+        }.get(user_lang)
+        await wa.send_text(conv_id, pad_msg)
+        return
+
+    # Rule 01: Filtre Coexistence strict — exiger attribution CTWA ou intention pédagogique
     is_greeting = _is_greeting_message(text_body)
     is_in_active_funnel = state not in ("WELCOME",) and (now - int(session.get("last_user_msg_at", 0))) < 48 * 3600
-    has_ad_trigger = bool(referral_text or ad_intent.get("matiere_id") or ad_intent.get("annee_id") or is_greeting)
-    if cfg.get("trigger_mode", "keywords_only") == "keywords_only" and not is_in_active_funnel and not clicked_id and not has_ad_trigger:
-        if not _matches_trigger_keywords(text_body, cfg.get("trigger_keywords") or DEFAULT_TRIGGER_KEYWORDS):
-            # Silence complet pour les contacts personnels hors sujet
-            return
+    has_pedagogical_trigger = bool(
+        referral_text
+        or ad_intent.get("matiere_id")
+        or ad_intent.get("annee_id")
+        or is_meta_cta
+        or _matches_trigger_keywords(text_body, cfg.get("trigger_keywords") or DEFAULT_TRIGGER_KEYWORDS)
+    )
+    if (
+        _SIM_CAPTURE_VAR.get() is None
+        and cfg.get("trigger_mode", "keywords_only") == "keywords_only"
+        and not is_in_active_funnel
+        and not clicked_id
+        and not has_pedagogical_trigger
+        and not attachments
+    ):
+        return
 
     # Routage direct intelligent si une matière ou une année/niveau a été détectée dans la pub / message du prospect
     if (ad_intent.get("matiere_id") or ad_intent.get("annee_id")) and not clicked_id and state not in ("WAIT_RECEIPT", "PAID_WAIT_EMAIL", "SUPPORT_MODE", "WAIT_CUSTOM_TEXT"):
@@ -5595,13 +6715,47 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         return
 
     # ---------- B. PARCOURS ENSEIGNANT & SAV ----------
+    if state == "PAD_WAIT_EMAIL" and text_body and not clicked_id:
+        extracted_email = extract_and_fix_email(text_body)
+        if extracted_email and session.get("pending_order_id"):
+            await finalize_pad_readonly_delivery_for_order(session["pending_order_id"], extracted_email)
+            return
+        bad_mail_msg = {
+            "fr": "Merci d'envoyer votre adresse Gmail (ex : `nom@gmail.com`) pour ouvrir l'accès lecture seule sur Google Drive.",
+            "en": "Please send your Gmail address (e.g. `name@gmail.com`) to open your read-only Google Drive preview.",
+            "ar": "أرسل بريدك Gmail بشكل صحيح (مثال: `nom@gmail.com`) لفتح رابط المعاينة على Google Drive.",
+        }.get(user_lang)
+        await wa.send_text(conv_id, bad_mail_msg)
+        return
+
     if state == "PAID_WAIT_EMAIL" and text_body and not clicked_id:
         extracted_email = extract_and_fix_email(text_body)
         if extracted_email and session.get("pending_order_id"):
             await finalize_clone_delivery_for_order(session["pending_order_id"], extracted_email)
             return
-        await wa.send_text(conv_id, "أرسل بريدك Gmail بشكل صحيح (مثال: `nom@gmail.com`) لإنشاء مجلدك فوراً.")
+        bad_mail_msg = {
+            "fr": "Merci d'envoyer une adresse email valide (ex : `nom@gmail.com`) pour recevoir votre pack (.zip).",
+            "en": "Please send a valid email address (e.g. `name@gmail.com`) to receive your .zip pack.",
+            "ar": "أرسل بريدك الإلكتروني بشكل صحيح (مثال: `nom@gmail.com`) لاستلام حقيبتك فوراً.",
+        }.get(user_lang, "Merci d'envoyer une adresse email valide (ex : `nom@gmail.com`).")
+        await wa.send_text(conv_id, bad_mail_msg)
         return
+
+    if state == "PREVIEW_SHOWN" and text_body and not clicked_id:
+        low_ack = re.sub(r"[!.,?؟]+", "", text_body.strip().lower())
+        if low_ack in {"merci", "merci beaucoup", "ok", "okay", "d'accord", "daccord", "bien", "super", "parfait", "thanks", "thank you", "شكرا", "بارك الله فيك", "يعطيك الصحة", "مشكور"}:
+            ack_msg = {
+                "fr": "Avec plaisir ! Est-ce que la mise en page correspond aux attentes de votre Inspecteur ? Je vous envoie le RIP BaridiMob / CCP pour le pack complet ?",
+                "en": "You're welcome! Does the layout match your Inspector's expectations? Shall I send our BaridiMob / CCP details for the full pack?",
+                "ar": "بكل سرور! هل التصميم يوافق متطلبات مفتشكم؟ هل أرسل لكم رقم BaridiMob / CCP لاستلام الحقيبة الكاملة الآن؟",
+            }.get(user_lang)
+            ack_btns = {
+                "fr": [("act_buy_now", "Oui, envoyer RIP"), ("act_pay_after_delivery", "Vérifier avant payer"[:20])],
+                "en": [("act_buy_now", "Yes, send RIP"), ("act_pay_after_delivery", "Verify before paying"[:20])],
+                "ar": [("act_buy_now", "نعم، أرسل RIP"), ("act_pay_after_delivery", "معاينة قبل الدفع"[:20])],
+            }.get(user_lang)
+            await wa.send_reply_buttons(conv_id, ack_msg, ack_btns)
+            return
 
     if clicked_id == "act_open_support" or text_body.lower() in {"sav", "support", "خدمة العملاء", "تعديل", "تعديل الملفات", "الدعم", "مجلدي"}:
         await send_support_menu(phone, conv_id)
@@ -5637,8 +6791,16 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
                 else:
                     await _handle_ai_response_and_route(phone, conv_id, session, ai_res, cfg)
                 return
-        elif att_url and (cart or draft.get("sku")):
+        elif att_url and (att_type in ("image", "document", "file", "pdf") or cart or draft.get("sku")):
             await handle_receipt_submission(phone, conv_id, att_url, platform_msg_id, session, caption_text=text_body)
+            return
+        elif att_type in ("audio", "voice", "ptt"):
+            fallback_voice = {
+                "fr": "Je n'ai pas pu transcrire votre message vocal. Pouvez-vous écrire votre matière et votre niveau (ex : Anglais 2AS) ?",
+                "en": "I could not transcribe your voice note. Could you type your subject and grade (e.g. English 2AS)?",
+                "ar": "تعذر تفريغ الرسالة الصوتية. هل يمكنكم كتابة المادة والمستوى (مثال : إنجليزية 2 ثانوي)؟",
+            }.get(user_lang)
+            await wa.send_text(conv_id, fallback_voice)
             return
 
     if state == "WAIT_RECEIPT" and text_body and not clicked_id:
@@ -5745,6 +6907,12 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         await send_preview_and_confirm_buttons(phone, conv_id, build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], draft["type_id"], draft.get("selected_supplements", []), custom_note=text_body))
         return
 
+    if clicked_id == "act_another_sample" and draft.get("cycle_id") and draft.get("matiere_id") and draft.get("annee_id"):
+        item = build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], draft.get("type_id") or "type_annee", draft.get("selected_supplements") or [])
+        if draft.get("allowed_resource_codes"):
+            item["allowed_resource_codes"] = draft["allowed_resource_codes"]
+        await send_preview_and_confirm_buttons(phone, conv_id, item, lang=user_lang)
+        return
     if clicked_id == "act_edit_supps" and draft.get("sku"):
         await send_supplements_upsell_menu(phone, conv_id, draft)
         return
@@ -5833,6 +7001,16 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
             draft["_fail_count"] = fails
             db.update_session(phone, draft_item=draft, conversation_id=conv_id, lang=user_lang)
             if fails >= 2:
+                db.save_learning_item({
+                    "kind": "friction",
+                    "status": "pending",
+                    "source": "bot_escalation",
+                    "question": text_body,
+                    "bad_reply": "(2 incompréhensions consécutives)",
+                    "ideal_reply": "",
+                    "error_type": "unrecognized_intent",
+                    "lang": user_lang,
+                })
                 esc_txt = {
                     "fr": "Je préfère ne pas vous faire perdre de temps. Je peux vous mettre directement en relation avec *Mme Ilhem Boucherit* pour répondre précisément à votre demande.",
                     "en": "Let me save you time — I can connect you directly with *Mme Ilhem Boucherit* to answer your exact question.",
@@ -5857,48 +7035,44 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
 async def _handle_ai_response_and_route(
     phone: str, conv_id: str, session: Dict[str, Any], ai_res: Dict[str, Any], cfg: Dict[str, Any]
 ) -> None:
-    ai_reply = str(ai_res.get("reply_ar") or "")[:260]
-    # Zéro spam notifications pour les prospects Ads : on ne notifie l'admin QUE si le contact demande explicitement un humain.
-    draft = session.get("draft_item", {})
-    if ai_res.get("detected_cycle_id") in CYCLES:
-        draft["cycle_id"] = ai_res["detected_cycle_id"]
-    if ai_res.get("detected_matiere_id") in SUBJECT_METADATA:
-        draft["matiere_id"] = ai_res["detected_matiere_id"]
-    if ai_res.get("detected_annee_id"):
-        draft["annee_id"] = ai_res["detected_annee_id"]
+    user_lang = session.get("lang", "ar")
+    ai_reply = strip_emojis_pro(str(ai_res.get("reply_ar") or ""))[:320]
+    draft = dict(session.get("draft_item") or {})
 
-    det_type = ai_res.get("detected_type_id")
-    if draft.get("cycle_id") and draft.get("matiere_id") and draft.get("annee_id") and det_type in FORMULES_LABELS:
-        item = build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], det_type)
-        if item["requires_custom_text"]:
-            db.update_session(phone, state="WAIT_CUSTOM_TEXT", draft_item=item, conversation_id=conv_id)
-            await send_custom_unit_or_sequence_prompt(conv_id, item)
-        else:
-            await send_preview_and_confirm_buttons(phone, conv_id, item, ai_prefix=ai_reply)
-        return
-    if draft.get("cycle_id") and draft.get("matiere_id") and draft.get("annee_id"):
-        db.update_session(phone, state="SELECT_TYPE", draft_item=draft, conversation_id=conv_id)
-        await send_formule_pricing_menu(conv_id, draft["cycle_id"], draft["matiere_id"], draft["annee_id"], ai_prefix=ai_reply)
-        return
-    if draft.get("cycle_id") and draft.get("matiere_id"):
-        db.update_session(phone, state="SELECT_ANNEE", draft_item=draft, conversation_id=conv_id)
-        await send_annee_menu(conv_id, draft["cycle_id"], draft["matiere_id"], ai_prefix=ai_reply)
-        return
-    if ai_res.get("detected_cycle_id") in CYCLES and session.get("state") in ("WELCOME", "SELECT_CYCLE"):
-        db.update_session(phone, state="SELECT_MATIERE", draft_item=draft, conversation_id=conv_id)
-        await send_matiere_menu(conv_id, ai_res["detected_cycle_id"], ai_prefix=ai_reply)
+    new_cyc = ai_res.get("detected_cycle_id") if ai_res.get("detected_cycle_id") in CYCLES else None
+    new_mat = ai_res.get("detected_matiere_id") if ai_res.get("detected_matiere_id") in SUBJECT_METADATA else None
+    new_ann = ai_res.get("detected_annee_id") or None
+    det_type = ai_res.get("detected_type_id") if ai_res.get("detected_type_id") in FORMULES_LABELS else None
+
+    changed_selection = bool(
+        (new_cyc and new_cyc != draft.get("cycle_id"))
+        or (new_mat and new_mat != draft.get("matiere_id"))
+        or (new_ann and new_ann != draft.get("annee_id"))
+        or det_type
+    )
+    if new_cyc:
+        draft["cycle_id"] = new_cyc
+    if new_mat:
+        draft["matiere_id"] = new_mat
+    if new_ann:
+        draft["annee_id"] = new_ann
+
+    # Ne déclencher un changement d'écran que si l'IA a détecté une NOUVELLE sélection (matière/niveau/formule)
+    if changed_selection and draft.get("cycle_id") and draft.get("matiere_id") and draft.get("annee_id"):
+        item = build_catalog_item(draft["cycle_id"], draft["matiere_id"], draft["annee_id"], det_type or "type_annee")
+        await send_preview_and_confirm_buttons(phone, conv_id, item, ai_prefix=ai_reply, lang=user_lang)
         return
 
-    # Anti-boucle : éviter de renvoyer le 1er menu en boucle si déjà envoyé récemment
-    now = int(time.time())
-    cooldown_sec = float(cfg.get("menu_cooldown_hours", 12)) * 3600
-    last_welcome_at = int(session.get("last_welcome_at", 0))
-    if session.get("state") in ("WELCOME", "SELECT_CYCLE") and (now - last_welcome_at) < cooldown_sec:
-        if cfg.get("silent_on_off_topic", True):
-            return
-        if ai_reply:
-            await wa.send_text(conv_id, ai_reply)
+    # Sinon : réponse conversationnelle naturelle dans la langue de l'utilisateur (AUCUN menu imposé, AUCUN code-switch)
+    if ai_reply:
+        human_lbl = {"fr": "Parler à Mme Ilhem", "en": "Talk to Mme Ilhem"}.get(user_lang, "التحدث مع إلهام")
+        btns: List[Tuple[str, str]] = [("act_help_human", human_lbl)]
+        if draft.get("sku") and draft.get("price_dzd"):
+            buy_lbl = {"fr": f"Commander ({draft['price_dzd']} DZD)", "en": f"Order ({draft['price_dzd']} DZD)"}.get(user_lang, f"طلب ({draft['price_dzd']} دج)")
+            btns.insert(0, ("act_buy_now", buy_lbl[:20]))
+        await wa.send_reply_buttons(conv_id, ai_reply, btns)
         return
+
     await re_prompt_current_step_buttons(phone, conv_id, session, ai_prefix=ai_reply)
 
 
@@ -6132,7 +7306,8 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
     <button class="tab"onclick="showTab('tab_ads', this); renderAdsSubjects();">Ads & Matières</button>
     <button class="tab"onclick="showTab('tab_teachers', this)">Équipe & FAQ</button>
     <button class="tab"onclick="showTab('tab_index', this); loadIndex();">Index EduGen v4 & QC</button>
-    <button class="tab"onclick="showTab('tab_sim', this)">Simulateur Chat</button>
+    <button class="tab" onclick="showTab('tab_learning', this); loadLearning();">Apprentissage IA</button>
+    <button class="tab" onclick="showTab('tab_sim', this)">Simulateur Chat</button>
     <button class="tab"onclick="showTab('tab_code', this)">Push Code & Déploiement</button>
   </div>
 
@@ -6415,12 +7590,56 @@ ADMIN_DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- TAB APPRENTISSAGE IA & AUDIT 1800 CONVOS WHATSAPP -->
+  <div id="tab_learning" class="panel">
+    <div class="grid">
+      <div class="card">
+        <h2>Extraction 1800 Convos WhatsApp (Zernio Inbox) <span id="lrn_scanned_badge" class="badge b-blue" style="margin-left:auto">0 scannées</span></h2>
+        <p style="font-size:13px;color:#94a3b8;margin-top:0">Extrait vos anciennes conversations WhatsApp par lots de 25 depuis Zernio et utilise Groq/OpenRouter pour identifier les erreurs de Meta Business Agent et les meilleures réponses de Mme Ilhem.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-primary btn-sm" onclick="importZernioBatch(false)">Analyser lot suivant (25 convos)</button>
+          <button class="btn btn-sec btn-sm" onclick="importZernioBatch(true)">Recommencer au début</button>
+        </div>
+        <div id="lrn_import_out" style="margin-top:8px;font-size:12.5px;color:#cbd5e1"></div>
+      </div>
+
+      <div class="card">
+        <h2>Importer un Export WhatsApp (.txt / JSON)</h2>
+        <p style="font-size:13px;color:#94a3b8;margin-top:0">Pour les conversations antérieures à Zernio : importez un fichier .txt exporté de WhatsApp Business ou collez des échanges ratés de Meta Business Agent.</p>
+        <textarea id="lrn_export_txt" dir="auto" style="min-height:70px" placeholder="Collez ici un extrait d'anciennes conversations WhatsApp..."></textarea>
+        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+          <label class="btn btn-sec btn-sm" style="margin:0;cursor:pointer">Charger .txt/.json <input type="file" style="display:none" onchange="readLearningFile(this)"></label>
+          <button class="btn btn-blue btn-sm" onclick="importLearningExport()">Extraire les leçons via IA</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        Validation des Leçons Apprises (En attente : <span id="lrn_pending_cnt">0</span> · Actives : <span id="lrn_approved_cnt">0</span>)
+        <select id="lrn_status_filter" style="width:auto;margin-left:auto" onchange="loadLearning()">
+          <option value="pending">En attente de validation</option>
+          <option value="approved">Approuvées (Actives dans le bot)</option>
+          <option value="ALL">Toutes</option>
+        </select>
+        <button class="btn btn-sec btn-sm" onclick="loadLearning()">Actualiser</button>
+      </h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Type / Source</th><th>Question Prof</th><th>Erreur Meta / Bot</th><th>Réponse Idéale (éditable)</th><th>Validation</th></tr></thead>
+          <tbody id="lrn_body"><tr><td colspan="5" style="color:#94a3b8">Cliquez sur l'onglet pour charger les leçons...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <!-- TAB 4: SIMULATEUR DE CHAT INTÉGRÉ -->
   <div id="tab_sim" class="panel">
     <div class="card">
       <h2>
          Simulateur WhatsApp (Test en local · 0 message réel envoyé)
-        <button class="btn btn-sec btn-sm"style="margin-left:auto"onclick="resetSim()">Réinitialiser session</button>
+        <label style="font-size:12.5px;font-weight:500;display:flex;align-items:center;gap:6px;margin-left:auto;margin-right:10px;cursor:pointer"><input type="checkbox" id="sim_bypass_payment" checked style="width:auto"> Désactiver le paiement (livraison directe)</label>
+        <button class="btn btn-sec btn-sm" onclick="resetSim()">Réinitialiser session</button>
       </h2>
       <div id="sim_chat" class="chat-box">
         <div class="msg sys">Envoyez un message (ex: « مذكرات », « cycle secondaire », « 1ap », « باريدي موب », « parler directement ») pour tester le bot en direct.</div>
@@ -7039,6 +8258,64 @@ async function runBatchQc(){
   if(r.ok){ toast('QC terminé sur '+(d.results||[]).length+'fiches'); loadIndex(); } else { toast(''+(d.detail||'Erreur QC Batch'), true); }
 }
 
+
+/* --- AUTO-APPRENTISSAGE & EXTRACTION 1800 CONVOS --- */
+async function loadLearning(){
+  const st=document.getElementById('lrn_status_filter')?.value||'pending';
+  const r=await fetch('/admin/api/learning/list?status='+encodeURIComponent(st));
+  if(!r.ok) return;
+  const d=await r.json();
+  const c=d.counts||{};
+  document.getElementById('lrn_pending_cnt').textContent=c.pending||0;
+  document.getElementById('lrn_approved_cnt').textContent=c.approved||0;
+  document.getElementById('lrn_scanned_badge').textContent=(c.zernio_scanned||0)+' convos scannées';
+  const rows=d.items||[];
+  const tbody=document.getElementById('lrn_body');
+  if(!rows.length){ tbody.innerHTML='<tr><td colspan="5" style="color:#94a3b8">Aucune leçon dans ce filtre. Lancez un lot Zernio ou importez un export WhatsApp.</td></tr>'; return; }
+  tbody.innerHTML=rows.map(it=>`<tr data-lid="${esc(it.id)}">
+    <td><span class="badge ${it.status==='approved'?'b-on':(it.status==='rejected'?'b-off':'b-warn')}">${esc(it.kind)}</span><br><span style="font-size:11px;color:#94a3b8">${esc(it.error_type||it.source)}</span></td>
+    <td dir="auto">${esc(it.question)}</td>
+    <td dir="auto" style="color:#fca5a5;font-size:12px">${esc(it.bad_reply||'-')}</td>
+    <td><textarea class="lrn-ideal" dir="auto" style="min-height:58px">${esc(it.ideal_reply||'')}</textarea></td>
+    <td style="white-space:nowrap">
+      ${it.status!=='approved'?`<button class="btn btn-primary btn-sm" onclick="learningAction('${esc(it.id)}','approve',this)">Approuver</button> `:''}
+      ${it.status!=='rejected'?`<button class="btn btn-danger btn-sm" onclick="learningAction('${esc(it.id)}','reject',this)">Rejeter</button>`:''}
+    </td>
+  </tr>`).join('');
+}
+async function learningAction(id, action, btn){
+  const tr=btn.closest('tr');
+  const ideal=tr?.querySelector('.lrn-ideal')?.value||'';
+  const r=await fetch('/admin/api/learning/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id, action, ideal_reply: ideal})});
+  if(r.ok){ toast(action==='approve'?'Leçon approuvée et activée dans le bot !':'Leçon rejetée'); loadLearning(); }
+  else { toast('Erreur validation', true); }
+}
+async function importZernioBatch(resetCursor){
+  const out=document.getElementById('lrn_import_out');
+  out.textContent='Extraction des conversations Zernio & analyse Groq/OpenRouter en cours...';
+  const r=await fetch('/admin/api/learning/import-zernio',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({batch_size:25, reset_cursor: !!resetCursor})});
+  const d=await r.json().catch(()=>({}));
+  if(r.ok){
+    out.textContent='Lot analysé : '+(d.scanned_now||0)+' convos (total: '+(d.total_scanned||0)+') — '+(d.lessons_created||0)+' nouvelles leçons extraites.'+(d.note?' '+d.note:'');
+    loadLearning();
+  } else { out.textContent='Erreur extraction : '+(d.detail||r.status); }
+}
+function readLearningFile(input){
+  const f=input.files[0]; if(!f) return;
+  const rd=new FileReader();
+  rd.onload=e=>{ document.getElementById('lrn_export_txt').value=String(e.target.result||'').slice(0,18000); toast('Fichier chargé : '+f.name); };
+  rd.readAsText(f);
+}
+async function importLearningExport(){
+  const content=document.getElementById('lrn_export_txt').value.trim();
+  if(content.length<20){ toast('Collez ou chargez au moins quelques échanges', true); return; }
+  toast('Analyse IA de vos anciennes conversations...');
+  const r=await fetch('/admin/api/learning/import-export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content})});
+  const d=await r.json().catch(()=>({}));
+  if(r.ok){ toast((d.lessons_created||0)+' leçons extraites !'); loadLearning(); }
+  else { toast('Erreur analyse : '+(d.detail||r.status), true); }
+}
+
 /* --- SIMULATEUR CHAT --- */
 function appendSim(role, text, buttons){
   const box=document.getElementById('sim_chat');
@@ -7069,7 +8346,8 @@ async function sendSim(forcedText, clickedId){
   if(!txt && !clickedId) return;
   if(forcedText===undefined) inp.value='';
   appendSim('user', txt||clickedId);
-  const r=await fetch('/admin/api/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:txt, clicked_id:clickedId||'', state:SIM_STATE.state, draft_item:SIM_STATE.draft_item})});
+  const bypassPay=document.getElementById('sim_bypass_payment')?document.getElementById('sim_bypass_payment').checked:true;
+  const r=await fetch('/admin/api/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:txt, clicked_id:clickedId||'', state:SIM_STATE.state, draft_item:SIM_STATE.draft_item, bypass_payment:bypassPay})});
   const d=await r.json();
   if(!r.ok){ appendSim('sys','Erreur simulation'); return; }
   SIM_STATE={state:d.next_state||'WELCOME', draft_item:d.draft_item||{}};
@@ -7290,6 +8568,138 @@ async def admin_api_save_config(request: Request, edugen_admin: Optional[str] = 
     safe_saved["openrouter_api_key"] = ""
     safe_saved["llm_providers"] = ai_assistant.get_providers_status()
     return {"status": "ok", "config": safe_saved}
+
+
+
+@app.get("/admin/api/learning/list")
+async def admin_api_learning_list(
+    request: Request,
+    status: str = Query("ALL"),
+    edugen_admin: Optional[str] = Cookie(default=None),
+):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    items = db.list_learning_items(status=status, limit=150)
+    all_items = db.list_learning_items(status="ALL", limit=500)
+    counts = {
+        "pending": sum(1 for x in all_items if x.get("status") == "pending"),
+        "approved": sum(1 for x in all_items if x.get("status") == "approved"),
+        "rejected": sum(1 for x in all_items if x.get("status") == "rejected"),
+        "zernio_scanned": int(db.get_setting("learning_zernio_scanned", "0") or "0"),
+        "zernio_cursor": db.get_setting("learning_zernio_cursor", ""),
+    }
+    return {"items": items, "counts": counts}
+
+
+@app.post("/admin/api/learning/action")
+async def admin_api_learning_action(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    item_id = str(body.get("id") or "").strip()
+    action = str(body.get("action") or "").strip().lower()
+    ideal_reply = body.get("ideal_reply")
+    if action == "add":
+        rec = db.save_learning_item({
+            "kind": body.get("kind") or "few_shot",
+            "status": "approved",
+            "source": "admin_manual",
+            "question": body.get("question") or "",
+            "ideal_reply": body.get("ideal_reply") or "",
+            "keywords": body.get("keywords") or [],
+            "lang": detect_user_language(str(body.get("question") or ""), "fr"),
+        })
+        return {"status": "ok", "item": rec}
+    if not item_id or action not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="Paramètres invalides")
+    new_st = "approved" if action == "approve" else "rejected"
+    rec = db.update_learning_status(item_id, new_st, ideal_reply=str(ideal_reply) if ideal_reply is not None else None)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Élément introuvable")
+    # Si FAQ suggérée approuvée -> l'injecter aussi dans panel_config["faq_rules"]
+    if new_st == "approved" and rec.get("kind") == "faq_suggestion" and rec.get("keywords") and rec.get("ideal_reply"):
+        cfg = db.get_panel_config(force_refresh=False)
+        faqs = list(cfg.get("faq_rules") or [])
+        faqs.append({"id": rec["id"], "keywords": rec["keywords"], "reply": rec["ideal_reply"]})
+        db.save_panel_config({"faq_rules": faqs})
+    return {"status": "ok", "item": rec}
+
+
+@app.post("/admin/api/orders/revoke-pad")
+async def admin_api_revoke_pad(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    """Révoque immédiatement l'accès Lecture Seule Drive d'une commande Pay-After-Delivery impayée."""
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    oid = int(body.get("order_id") or 0)
+    ord_obj = db.get_order(oid) if oid else None
+    if not ord_obj or not ord_obj.get("cloned_folder_id"):
+        raise HTTPException(status_code=404, detail="Commande ou dossier Drive introuvable")
+    ok_rev = await asyncio.to_thread(drive_service.revoke_drive_access, ord_obj["cloned_folder_id"], "", ord_obj.get("email", ""))
+    if ok_rev:
+        db.update_order_status(oid, "PAD_REVOKED")
+    return {"status": "ok" if ok_rev else "error", "order_id": oid, "revoked": ok_rev}
+
+
+@app.post("/admin/api/learning/import-zernio")
+async def admin_api_learning_import_zernio(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    """Extrait un lot de conversations WhatsApp historiques depuis Zernio Inbox API et extrait les erreurs Meta Business Agent via Groq/OpenRouter."""
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json() if await request.body() else {}
+    batch_size = min(max(5, int(body.get("batch_size") or 25)), 50)
+    reset_cursor = bool(body.get("reset_cursor", False))
+    cursor = "" if reset_cursor else db.get_setting("learning_zernio_cursor", "")
+
+    convs, next_cursor = await wa.list_inbox_conversations(limit=batch_size, cursor=cursor)
+    if not convs:
+        return {"status": "ok", "scanned_now": 0, "lessons_created": 0, "next_cursor": "", "note": "Aucune conversation retournée par Zernio (vérifiez ZERNIO_API_KEY / ZERNIO_ACCOUNT_ID ou importez un export WhatsApp .txt)."}
+
+    transcripts: List[str] = []
+    for c in convs:
+        cid = str(c.get("id") or c.get("_id") or "")
+        if not cid:
+            continue
+        # Rule 01: Exclure du fine-tuning les conversations personnelles (>150 messages sans attribution CTWA)
+        msg_count = int(c.get("messageCount") or c.get("messagesCount") or 0)
+        has_ctwa = bool(c.get("referral") or (c.get("metadata") or {}).get("referral") or (c.get("metadata") or {}).get("ctwa"))
+        if msg_count > 150 and not has_ctwa:
+            continue
+        msgs = await wa.list_conversation_messages(cid, limit=20)
+        lines: List[str] = []
+        for m in reversed(msgs):
+            txt = str(m.get("text") or m.get("message") or "").strip()
+            if not txt:
+                continue
+            role = "PROF" if m.get("direction") == "inbound" else "AGENT/ILHEM"
+            lines.append(f"{role}: {strip_pii_for_training(txt)[:200]}")
+        if len(lines) >= 2:
+            transcripts.append("\n".join(lines[:14]))
+
+    created: List[Dict[str, Any]] = []
+    for i in range(0, len(transcripts), 10):
+        created.extend(await ai_assistant.mine_meta_agent_errors_from_transcripts(transcripts[i:i + 10], source_label="zernio_1800"))
+
+    prev_total = int(db.get_setting("learning_zernio_scanned", "0") or "0")
+    new_total = len(convs) if reset_cursor else (prev_total + len(convs))
+    db.set_setting("learning_zernio_scanned", str(new_total))
+    db.set_setting("learning_zernio_cursor", next_cursor)
+    return {"status": "ok", "scanned_now": len(convs), "total_scanned": new_total, "lessons_created": len(created), "next_cursor": next_cursor}
+
+
+@app.post("/admin/api/learning/import-export")
+async def admin_api_learning_import_export(request: Request, edugen_admin: Optional[str] = Cookie(default=None)):
+    """Analyse un export WhatsApp (.txt collé ou JSON) de vos anciennes conversations Meta Business Agent."""
+    if not _is_panel_authenticated(request, edugen_admin):
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    body = await request.json()
+    raw_text = str(body.get("content") or "").strip()
+    if len(raw_text) < 20:
+        raise HTTPException(status_code=400, detail="Contenu trop court")
+    # Découper en blocs de ~1200 caractères pour l'analyse Groq/OpenRouter
+    chunks = [raw_text[i:i + 1200] for i in range(0, min(len(raw_text), 18000), 1200)]
+    created = await ai_assistant.mine_meta_agent_errors_from_transcripts(chunks[:10], source_label="whatsapp_export")
+    return {"status": "ok", "chunks_analyzed": len(chunks[:10]), "lessons_created": len(created)}
 
 
 @app.post("/admin/api/llm/test")
@@ -7607,9 +9017,14 @@ async def admin_api_simulate(request: Request, edugen_admin: Optional[str] = Coo
     if body.get("reset_quota"):
         db._sample_quota_cache.pop(sim_phone, None)
         db._session_mem_cache.pop(sim_phone, None)
+        if hasattr(db, "unmute_phone"):
+            db.unmute_phone(sim_phone)
         if hasattr(db, "update_session"):
-            db.update_session(sim_phone, state="WELCOME", draft_item={}, cart=[], conversation_id=sim_conv, last_welcome_at=0, lang="ar")
+            db.update_session(sim_phone, state="WELCOME", draft_item={}, cart=[], conversation_id=sim_conv, last_welcome_at=0, lang="fr")
         return {"status": "ok"}
+    # Toujours lever une éventuelle pause humaine résiduelle sur la session du simulateur
+    if hasattr(db, "unmute_phone"):
+        db.unmute_phone(sim_phone)
 
     text_body = str(body.get("text") or "").strip()
     clicked_id = str(body.get("clicked_id") or "").strip()
@@ -7633,12 +9048,15 @@ async def admin_api_simulate(request: Request, edugen_admin: Optional[str] = Coo
         },
     }
 
+    bypass_payment = bool(body.get("bypass_payment", True))
     captured: List[Dict[str, Any]] = []
     token = _SIM_CAPTURE_VAR.set(captured)
+    pay_token = _SIM_BYPASS_PAYMENT_VAR.set(bypass_payment)
     try:
         await process_zernio_incoming_event(sim_payload)
     finally:
         _SIM_CAPTURE_VAR.reset(token)
+        _SIM_BYPASS_PAYMENT_VAR.reset(pay_token)
 
     sess = db.get_session(sim_phone, sim_conv)
     if not captured:
