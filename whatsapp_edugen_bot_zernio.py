@@ -47,6 +47,7 @@ import xml.etree.ElementTree as ET
 import hashlib
 import logging
 import smtplib
+import socket
 import asyncio
 import tempfile
 import threading
@@ -220,6 +221,8 @@ class Config:
     SMTP_PASSWORD: str = os.getenv("SMTP_PASSWORD", "")
     SMTP_FROM: str = os.getenv("SMTP_FROM", "")
     EMAIL_MAX_ZIP_MB: int = int(os.getenv("EMAIL_MAX_ZIP_MB", "20"))
+    RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "")
+    BREVO_API_KEY: str = os.getenv("BREVO_API_KEY", "")
     SENDER_NAME: str = os.getenv("SENDER_NAME", "حقيبة الأستاذ الجزائرية - مذكرات بيداغوجية")
 
 
@@ -1271,14 +1274,31 @@ def _keyword_matches_text(kw: str, text_low: str) -> bool:
 def _detect_level_and_cycle(text_low: str) -> Tuple[Optional[str], Optional[str]]:
     if not text_low:
         return None, None
-    # 1. Codes explicites 1AP..5AP, 1AM..4AM, 1AS..3AS (avec espaces ou variantes 1ère AS, 4ème AM...)
-    m_ap = re.search(r"\b([1-5])\s*(?:ap|ère\s*ap|ere\s*ap|eme\s*ap|ème\s*ap|ابتدائي)\b", text_low)
+    t_norm = text_low
+    for word_ord, digit_ord in (
+        ("première", "1ere"), ("premiere", "1ere"), ("deuxième", "2eme"), ("deuxieme", "2eme"),
+        ("troisième", "3eme"), ("troisieme", "3eme"), ("quatrième", "4eme"), ("quatrieme", "4eme"),
+        ("cinquième", "5eme"), ("cinquieme", "5eme"),
+        ("first", "1st"), ("second", "2nd"), ("third", "3rd"), ("fourth", "4th"), ("fifth", "5th"),
+    ):
+        t_norm = re.sub(rf"\b{word_ord}\b", digit_ord, t_norm)
+
+    m_ap = re.search(
+        r"\b([1-5])\s*(?:ap|(?:ère|ere|ème|eme|e|st|nd|rd|th)?\s*(?:ap|ann[ée]e\s+primaire|primaire|year\s+primary|primary)|ابتدائي)\b",
+        t_norm,
+    )
     if m_ap:
         return f"an_{m_ap.group(1)}ap", "cycle_primaire"
-    m_am = re.search(r"\b([1-4])\s*(?:am|ère\s*am|ere\s*am|eme\s*am|ème\s*am|متوسط)\b", text_low)
+    m_am = re.search(
+        r"\b([1-4])\s*(?:am|(?:ère|ere|ème|eme|e|st|nd|rd|th)?\s*(?:am|ann[ée]e\s+(?:moyenne|moyen)|moyenne|moyen|cem|year\s+middle(?:\s+school)?|middle\s+school)|متوسط)\b",
+        t_norm,
+    )
     if m_am:
         return f"an_{m_am.group(1)}am", "cycle_moyen"
-    m_as = re.search(r"\b([1-3])\s*(?:as|ère\s*as|ere\s*as|eme\s*as|ème\s*as|ثانوي)\b", text_low)
+    m_as = re.search(
+        r"\b([1-3])\s*(?:as|(?:ère|ere|ème|eme|e|st|nd|rd|th)?\s*(?:as|ann[ée]e\s+(?:secondaire|lyc[ée]e)|secondaire|lyc[ée]e|year\s+high(?:\s+school)?|high\s+school)|ثانوي)\b",
+        t_norm,
+    )
     if m_as:
         return f"an_{m_as.group(1)}as", "cycle_lycee"
 
@@ -1977,6 +1997,12 @@ class FirestoreDatabase:
         if resource_codes:
             res_set = set(resource_codes)
             rows = [r for r in rows if r.get("resource_code", "02") in res_set]
+            if res_set == {"02"}:
+                _non_fiche_re = re.compile(r"(flashcard|examen|examens|devoir|composition|\.pptx$|04\s*-|05\s*-|06\s*-|07\s*-)", re.I)
+                rows = [
+                    r for r in rows
+                    if not _non_fiche_re.search(f"{r.get('folder_path','')} {r.get('macro_unit','')} {r.get('file_name','')}")
+                ]
 
         rows.sort(key=lambda r: (r.get("matiere_id", ""), r.get("level_code", ""), r.get("macro_unit", ""), r.get("micro_seq", ""), r.get("file_name", "")))
 
@@ -2897,6 +2923,12 @@ class NeonPostgresDatabase:
                 and (not resource_codes or r.get("resource_code", "02") in resource_codes)
             ]
 
+        if resource_codes and set(resource_codes) == {"02"}:
+            _non_fiche_re = re.compile(r"(flashcard|examen|examens|devoir|composition|\.pptx$|04\s*-|05\s*-|06\s*-|07\s*-)", re.I)
+            rows = [
+                r for r in rows
+                if not _non_fiche_re.search(f"{r.get('folder_path','')} {r.get('macro_unit','')} {r.get('file_name','')}")
+            ]
         rows.sort(key=lambda r: (r.get("matiere_id", ""), r.get("level_code", ""), r.get("macro_unit", ""), r.get("micro_seq", ""), r.get("file_name", "")))
         if custom_filter and rows:
             cf_norm = custom_filter.strip().lower()
@@ -3658,11 +3690,22 @@ class GoogleWorkspaceDeliveryAndSupportService:
                 if only_subjects and c_mat and c_mat not in only_subjects:
                     continue
 
-                m_res = re.match(r"^(0[0-7])\s*-", cname)
-                c_res = m_res.group(1) if m_res else current_res_code
+                m_res = re.match(r"^(0[0-7])\s*[-_]", cname)
+                inferred_folder_res = ""
+                if not m_res:
+                    if any(w in clow for w in ("flashcard", "pptx", "diaporama", "vidéo", "video", "audio")):
+                        inferred_folder_res = "05"
+                    elif any(w in clow for w in ("examen", "exam", "devoir", "composition", "eval", "éval", "اختبار", "فرض")):
+                        inferred_folder_res = "04"
+                    elif any(w in clow for w in ("td", "tp", "remediation", "remédiation", "atelier")):
+                        inferred_folder_res = "03"
+                    elif any(w in clow for w in ("progression", "tadarouj", "cahier", "تدرج")):
+                        inferred_folder_res = "01"
+                c_res = m_res.group(1) if m_res else (inferred_folder_res or current_res_code)
                 c_macro, c_micro = macro_unit, micro_seq
                 is_struct_node = bool(
                     m_res
+                    or inferred_folder_res
                     or (not cycle_id and c_cycle)
                     or (not matiere_id and c_mat)
                     or (not level_code and c_lvl)
@@ -4072,6 +4115,13 @@ class GoogleWorkspaceDeliveryAndSupportService:
 
         cloned_files: List[Dict[str, str]] = []
 
+        if not tasks:
+            try:
+                svc.files().delete(fileId=root_folder_id, supportsAllDrives=True).execute()
+            except Exception:
+                pass
+            return "", "", []
+
         def _copy_one(fmeta: Dict[str, Any], path_parts: Tuple[str, ...]) -> Optional[Dict[str, str]]:
             dest_folder_id = ensure_subfolder(path_parts)
             for attempt in range(3):
@@ -4088,7 +4138,11 @@ class GoogleWorkspaceDeliveryAndSupportService:
                         "rel_path": "/".join(p for p in path_parts if p),
                     }
                 except Exception as e:
-                    if attempt < 2 and any(tok in str(e).lower() for tok in ("429", "403", "ratelimit", "userratelimit", "500", "503")):
+                    err_low = str(e).lower()
+                    if "storagequotaexceeded" in err_low or ("quota" in err_low and "exceeded" in err_low):
+                        logger.warning(f"[Drive Clone] Quota Drive compte de service saturé ({fmeta['file_id']}): {e}")
+                        return None
+                    if attempt < 2 and any(tok in err_low for tok in ("429", "403", "ratelimit", "userratelimit", "500", "503")):
                         time.sleep(0.8 * (2 ** attempt))
                         continue
                     logger.warning(f"[Drive Clone] Échec copie {fmeta['file_id']}: {e}")
@@ -4100,6 +4154,14 @@ class GoogleWorkspaceDeliveryAndSupportService:
                 res = fut.result()
                 if res:
                     cloned_files.append(res)
+
+        if not cloned_files:
+            try:
+                svc.files().delete(fileId=root_folder_id, supportsAllDrives=True).execute()
+            except Exception:
+                pass
+            gc.collect()
+            return "", "", []
 
         if client_email:
             if read_only:
@@ -4442,16 +4504,54 @@ class GoogleWorkspaceDeliveryAndSupportService:
             if zip_bytes and zip_filename:
                 msg.add_attachment(zip_bytes, maintype="application", subtype="zip", filename=zip_filename)
 
-            if int(Config.SMTP_PORT) == 587:
-                with smtplib.SMTP(Config.SMTP_HOST, Config.SMTP_PORT, timeout=30) as server:
-                    server.starttls()
-                    server.login(Config.SMTP_USER, Config.SMTP_PASSWORD)
-                    server.send_message(msg)
-            else:
-                with smtplib.SMTP_SSL(Config.SMTP_HOST, Config.SMTP_PORT, timeout=30) as server:
-                    server.login(Config.SMTP_USER, Config.SMTP_PASSWORD)
-                    server.send_message(msg)
-            return True, "Email envoyé"
+            if Config.RESEND_API_KEY:
+                import base64 as _b64
+                resend_payload: Dict[str, Any] = {
+                    "from": msg["From"],
+                    "to": [recipient_email],
+                    "subject": msg["Subject"],
+                    "html": html,
+                }
+                if zip_bytes and zip_filename:
+                    resend_payload["attachments"] = [{"filename": zip_filename, "content": _b64.b64encode(zip_bytes).decode("ascii")}]
+                r_res = httpx.post(
+                    "https://api.resend.com/emails",
+                    headers={"Authorization": f"Bearer {Config.RESEND_API_KEY}", "Content-Type": "application/json"},
+                    json=resend_payload,
+                    timeout=30.0,
+                )
+                if 200 <= r_res.status_code < 300:
+                    return True, "Email envoyé (Resend)"
+                logger.warning(f"Resend HTTP {r_res.status_code}: {r_res.text[:160]}")
+
+            ipv4_host = Config.SMTP_HOST
+            try:
+                infos = socket.getaddrinfo(Config.SMTP_HOST, int(Config.SMTP_PORT), socket.AF_INET, socket.SOCK_STREAM)
+                if infos:
+                    ipv4_host = infos[0][4][0]
+            except Exception:
+                pass
+
+            last_smtp_err = ""
+            ports_to_try = [587, 465] if int(Config.SMTP_PORT) == 587 else [int(Config.SMTP_PORT), 587]
+            for port_try in ports_to_try:
+                try:
+                    if port_try == 587:
+                        with smtplib.SMTP(ipv4_host, 587, timeout=25) as server:
+                            server.ehlo()
+                            server.starttls()
+                            server.ehlo()
+                            server.login(Config.SMTP_USER, Config.SMTP_PASSWORD)
+                            server.send_message(msg)
+                    else:
+                        with smtplib.SMTP_SSL(ipv4_host, port_try, timeout=25) as server:
+                            server.login(Config.SMTP_USER, Config.SMTP_PASSWORD)
+                            server.send_message(msg)
+                    return True, f"Email envoyé (SMTP:{port_try})"
+                except Exception as se:
+                    last_smtp_err = str(se)
+            logger.error(f"Erreur email SMTP: {last_smtp_err}")
+            return False, f"Erreur SMTP: {last_smtp_err[:120]}"
         except Exception as e:
             logger.error(f"Erreur email SMTP: {e}")
             return False, f"Erreur SMTP: {str(e)[:120]}"
@@ -5156,11 +5256,30 @@ wa = ZernioWhatsAppClient()
 # 8. UTILITAIRES PANIER & ÉCRANS INTERACTIFS
 # ==============================================================================
 EMAIL_EXTRACT_REGEX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-COMMON_DOMAIN_TYPOS = {"@gamil.com": "@gmail.com", "@gmial.com": "@gmail.com", "@gmai.com": "@gmail.com"}
+COMMON_DOMAIN_TYPOS = {"@gamil.com": "@gmail.com", "@gmial.com": "@gmail.com", "@gmai.com": "@gmail.com", "@gmail.con": "@gmail.com", "@gmail.cm": "@gmail.com", "@gmail.co": "@gmail.com", "@yaho.com": "@yahoo.com", "@hotmal.com": "@hotmail.com"}
+
+
+def _is_valid_email_domain(email: str) -> bool:
+    """Vérifie la syntaxe stricte + la résolution DNS du domaine (évite les échecs silencieux sur adresse erronée)."""
+    if not email or "@" not in email or ".." in email:
+        return False
+    local, domain = email.rsplit("@", 1)
+    if not local or not domain or "." not in domain or domain.startswith(".") or domain.endswith("."):
+        return False
+    tld = domain.rsplit(".", 1)[-1]
+    if len(tld) < 2 or not tld.isalpha():
+        return False
+    if domain in ("gmail.com", "yahoo.com", "yahoo.fr", "hotmail.com", "hotmail.fr", "outlook.com", "live.fr", "icloud.com"):
+        return True
+    try:
+        socket.getaddrinfo(domain, None)
+        return True
+    except Exception:
+        return False
 
 
 def extract_and_fix_email(raw_text: str) -> Optional[str]:
-    cleaned = re.sub(r"\s*@\s*", "@", raw_text.strip().lower())
+    cleaned = re.sub(r"\s*@\s*", "@", str(raw_text or "").strip().lower())
     cleaned = re.sub(r"\s*\.\s*", ".", cleaned)
     match = EMAIL_EXTRACT_REGEX.search(cleaned)
     if not match:
@@ -5170,6 +5289,8 @@ def extract_and_fix_email(raw_text: str) -> Optional[str]:
         if email.endswith(wrong):
             email = email[: -len(wrong)] + right
             break
+    if not _is_valid_email_domain(email):
+        return None
     return email
 
 
@@ -5795,11 +5916,20 @@ async def finalize_clone_delivery_for_order(order_id: int, client_email: str) ->
         zip_bytes, zip_filename, zip_download_url, l,
     )
 
+    if not mail_ok and not folder_url and not zip_download_url:
+        err_msg = {
+            "fr": f"Votre commande #{order_id} est validée, mais l'envoi automatique vers `{client_email}` a échoué ({mail_detail}). Nous restons disponibles pour votre suivi client.",
+            "en": f"Your order #{order_id} is confirmed, but automatic delivery to `{client_email}` failed ({mail_detail}). We remain available for your follow-up.",
+            "ar": f"تم تأكيد طلبك #{order_id}، لكن تعذر الإرسال التلقائي إلى `{client_email}` ({mail_detail}). نبقى في خدمتكم لمتابعة طلبكم.",
+        }.get(l)
+        await wa.send_reply_buttons(conv_id, err_msg, [("act_help_human", "Mme Ilhem" if l != "ar" else "التواصل مع إلهام")])
+        return
+
     zip_line_fr = (
         f"Archive *{zip_filename}* ({zip_size_mb} Mo) envoyée en pièce jointe à `{client_email}`."
         if (mail_ok and zip_bytes) else (
-            f"Lien de téléchargement ZIP ({zip_size_mb} Mo) envoyé à `{client_email}` : {zip_download_url}"
-            if (mail_ok and zip_download_url) else (
+            f"Lien de téléchargement ZIP ({zip_size_mb} Mo) : {zip_download_url}"
+            if zip_download_url else (
                 f"Email envoyé à `{client_email}`."
                 if mail_ok else f"Archive prête ({zip_filename}, {zip_size_mb} Mo) — email non envoyé ({mail_detail})."
             )
@@ -5810,40 +5940,40 @@ async def finalize_clone_delivery_for_order(order_id: int, client_email: str) ->
     if l == "fr":
         await wa.send_reply_buttons(
             conv_id,
-            f"*Commande #{order_id} livrée.*\n\n{zip_line_fr}{drive_line_fr}\n\nSi vous souhaitez personnaliser vos fiches (nom, établissement), cliquez sur *Support / Personnalisation*.",
-            [("act_open_support", "Support / Modif"), ("act_add_more", "Menu")],
+            f"*Commande #{order_id} livrée.*\n\n{zip_line_fr}{drive_line_fr}\n\nNous restons disponibles pour votre suivi client.",
+            [("act_add_more", "Menu")],
         )
     elif l == "en":
         drive_line_en = f"\nGoogle Drive folder: {folder_url}" if folder_url else ""
         zip_line_en = (
             f"Archive *{zip_filename}* ({zip_size_mb} MB) emailed as an attachment to `{client_email}`."
             if (mail_ok and zip_bytes) else (
-                f"Direct ZIP download link ({zip_size_mb} MB) emailed to `{client_email}`: {zip_download_url}"
-                if (mail_ok and zip_download_url) else (
+                f"ZIP download link ({zip_size_mb} MB): {zip_download_url}"
+                if zip_download_url else (
                     f"Delivery email sent to `{client_email}`." if mail_ok else f"Archive ready ({zip_filename}) — email not sent ({mail_detail})."
                 )
             )
         )
         await wa.send_reply_buttons(
             conv_id,
-            f"*Order #{order_id} delivered.*\n\n{zip_line_en}{drive_line_en}",
-            [("act_open_support", "Support / Edit"), ("act_add_more", "Menu")],
+            f"*Order #{order_id} delivered.*\n\n{zip_line_en}{drive_line_en}\n\nWe remain available for your follow-up.",
+            [("act_add_more", "Menu")],
         )
     else:
         drive_line_ar = f"\nرابط مجلدك على Drive : {folder_url}" if folder_url else ""
         zip_line_ar = (
             f"تم إرسال الملف المضغوط *{zip_filename}* ({zip_size_mb} Mo) مباشرة إلى بريدك `{client_email}`."
             if (mail_ok and zip_bytes) else (
-                f"تم إرسال رابط تحميل الملف المضغوط (.zip) إلى `{client_email}` : {zip_download_url}"
-                if (mail_ok and zip_download_url) else (
+                f"رابط تحميل الملف المضغوط (.zip) : {zip_download_url}"
+                if zip_download_url else (
                     f"تم الإرسال إلى بريدك `{client_email}`." if mail_ok else f"الملف المضغوط جاهز ({zip_filename}) — تعذر إرسال البريد ({mail_detail})."
                 )
             )
         )
         await wa.send_reply_buttons(
             conv_id,
-            f"*تم تسليم طلبك #{order_id}.*\n\n{zip_line_ar}{drive_line_ar}",
-            [("act_open_support", "خدمة العملاء/تعديل"), ("act_add_more", "القائمة الرئيسية")],
+            f"*تم تسليم طلبك #{order_id}.*\n\n{zip_line_ar}{drive_line_ar}\n\nنبقى في خدمتكم لمتابعة طلبكم.",
+            [("act_add_more", "القائمة الرئيسية")],
         )
 
 
