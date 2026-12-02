@@ -97,7 +97,7 @@ except ImportError:
 try:
     from google.oauth2 import service_account
     from googleapiclient.discovery import build
-    from googleapiclient.http import MediaIoBaseDownload, MediaFileUpload
+    from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload, MediaFileUpload
     GOOGLE_DRIVE_AVAILABLE = True
 except ImportError:
     GOOGLE_DRIVE_AVAILABLE = False
@@ -1989,7 +1989,7 @@ class FirestoreDatabase:
             res_set = set(resource_codes)
             rows = [r for r in rows if r.get("resource_code", "02") in res_set]
             if res_set == {"02"}:
-                _non_fiche_re = re.compile(r"(flashcard|examen|examens|devoir|composition|progression|tadarouj|sequence_map|teacher_log|cahier_prof|^0[01]_|\.pptx$|00\s*-|01\s*-|04\s*-|05\s*-|06\s*-|07\s*-)", re.I)
+                _non_fiche_re = re.compile(r"(flashcard|examen|examens|devoir|composition|\.pptx$|04\s*-|05\s*-|06\s*-|07\s*-)", re.I)
                 rows = [
                     r for r in rows
                     if not _non_fiche_re.search(f"{r.get('folder_path','')} {r.get('macro_unit','')} {r.get('file_name','')}")
@@ -2556,8 +2556,16 @@ class NeonPostgresDatabase:
             if self._pool is not None:
                 conn = self._pool.getconn()
                 from_pool = True
-                # Vérifier que la connexion n'est pas fermée par Neon scale-to-zero
-                if getattr(conn, "closed", 0) != 0:
+                # Ping SELECT 1 pour détecter une connexion SSL coupée côté serveur par Neon scale-to-zero
+                stale = getattr(conn, "closed", 0) != 0
+                if not stale:
+                    try:
+                        with conn.cursor() as _pc:
+                            _pc.execute("SELECT 1")
+                        conn.rollback()
+                    except Exception:
+                        stale = True
+                if stale:
                     try:
                         self._pool.putconn(conn, close=True)
                     except Exception:
@@ -2947,7 +2955,7 @@ class NeonPostgresDatabase:
             ]
 
         if resource_codes and set(resource_codes) == {"02"}:
-            _non_fiche_re = re.compile(r"(flashcard|examen|examens|devoir|composition|progression|tadarouj|sequence_map|teacher_log|cahier_prof|^0[01]_|\.pptx$|00\s*-|01\s*-|04\s*-|05\s*-|06\s*-|07\s*-)", re.I)
+            _non_fiche_re = re.compile(r"(flashcard|examen|examens|devoir|composition|\.pptx$|04\s*-|05\s*-|06\s*-|07\s*-)", re.I)
             rows = [
                 r for r in rows
                 if not _non_fiche_re.search(f"{r.get('folder_path','')} {r.get('macro_unit','')} {r.get('file_name','')}")
@@ -4696,7 +4704,7 @@ def build_catalog_item(
     else:
         total_item_price = base_price + adaptee_extra + (len(supps) * addon_unit)
 
-    allowed_res_codes: List[str] = [] if type_id == "type_standalone_supp" else ["02"]
+    allowed_res_codes: List[str] = [] if type_id == "type_standalone_supp" else ["00", "01", "02"]
     for sid in supps:
         for rcode in SUPPLEMENTS_CATALOG.get(sid, {}).get("resource_codes", []):
             if rcode not in allowed_res_codes:
@@ -4928,6 +4936,33 @@ class SmartTeacherAIAssistant:
                 )
                 if res is not None:
                     return res, f"groq:{gm}"
+            # Si tous les modèles Groq configurés échouent (ex: 404 model_not_found), auto-découvrir les modèles actifs sur cette clé
+            discovered = list(getattr(self, "_groq_discovered_models", None) or [])
+            if not discovered:
+                try:
+                    rm = await self.http.get("https://api.groq.com/openai/v1/models", headers={"Authorization": f"Bearer {creds['groq_key']}"})
+                    if rm.status_code == 200:
+                        mids = [str(x.get("id") or "") for x in (rm.json().get("data") or []) if isinstance(x, dict)]
+                        chat_mids = [
+                            m for m in mids
+                            if m and not any(bad in m.lower() for bad in ("whisper", "tts", "guard", "embed", "safeguard", "prompt-guard", "orpheus", "playai"))
+                        ]
+                        chat_mids.sort(key=lambda m: (0 if "llama" in m.lower() else (1 if "qwen" in m.lower() or "gemma" in m.lower() else 2), m))
+                        discovered = chat_mids[:4]
+                        self._groq_discovered_models = discovered
+                        logger.info(f"[Groq Auto-Discovery] Modèles actifs détectés : {discovered}")
+                except Exception as ge:
+                    logger.warning(f"[Groq Auto-Discovery] Échec liste modèles : {ge}")
+            for dm in discovered:
+                if dm in groq_models:
+                    continue
+                res = await self._call_openai_compat_json(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    creds["groq_key"], dm, system_prompt, user_text,
+                    diag_out=diag_out, diag_key="groq",
+                )
+                if res is not None:
+                    return res, f"groq:{dm}"
         elif diag_out is not None:
             diag_out["groq"] = {"configured": False, "error": "GROQ_API_KEY non définie"}
 
@@ -5066,7 +5101,7 @@ class SmartTeacherAIAssistant:
         1) N'utilise JAMAIS d'emoji.
         2) Ne mentionne JAMAIS que nous avons plusieurs matières ou d'autres matières. Parle uniquement de la matière demandée par l'enseignant.
         3) Ne mentionne JAMAIS le nombre total de fichiers (ex: "168 fichiers") ni de noms de fichiers techniques.
-        4) Comprends nos ressources : fiches de cours en deux versions distinctes — *Basées sur le Manuel* (Moyen 1500 DA, Lycée 2000 DA) ET *Adaptées et Intégrées avec supports inédits* (+500 DA, soit Moyen 2000 DA et Lycée 2500 DA), plus devoirs & examens (+500 DA en bonus, NON inclus dans le pack de base). Les TD existent UNIQUEMENT au Moyen (CEM 1AM-4AM) : ne mentionne JAMAIS de TD pour le Primaire ni pour le Lycée, et ne mentionne JAMAIS de flashcards pour le Français/Anglais au Lycée.
+        4) Comprends nos ressources : les packs fiches incluent les *progressions annuelles*, mais PAS les évaluations/devoirs (bonus +500 DA). Deux versions existent : *Basées sur le Manuel* (Primaire 1000 DA, Moyen 1500 DA, Lycée 2000 DA) ET *Adaptées et Intégrées avec supports inédits* (+500 DA, soit Moyen 2000 DA et Lycée 2500 DA — propose toujours cette option). Les TD existent UNIQUEMENT au Moyen (1AM-4AM) ; jamais de flashcards pour le Français/Anglais au Lycée.
         5) Si la matière ou le niveau est déjà dans la sélection mémorisée ou l'historique, ne les redemande JAMAIS.
         6) Si l'enseignant n'aime pas le format, la mise en page ou le modèle, propose-lui immédiatement du SUR-MESURE (adaptation au canevas de son inspecteur ou de son établissement).
         7) Si l'enseignant hésite sur la confiance ou le prix, ou demande le Lycée (2000+ DZD) / cycle complet, propose-lui le PAIEMENT APRÈS LIVRAISON en accès Google Drive LECTURE SEULE (vérification avant paiement, puis déblocage Éditeur + ZIP après reçu).
@@ -5781,16 +5816,16 @@ async def send_preview_and_confirm_buttons(phone: str, conv_id: str, item: Dict[
 
     cyc_id = item.get("cycle_id", "")
     is_lycee_lang = (cyc_id == "cycle_lycee" and item.get("matiere_id") in ("mat_francais", "mat_anglais"))
+    is_adaptee = (str(item.get("style_pref") or "").lower() == "adaptee")
     if l == "fr":
-        reassure = "S'ouvre sur téléphone et PC (Word .docx modifiable, transférable à la photocopieuse)."
+        reassure = "S'ouvre sur téléphone et PC (Word .docx modifiable, transférable à la photocopieuse), progressions annuelles incluses."
+        inedit_pitch = "" if (is_adaptee or cyc_id == "cycle_primaire") else " Version *adaptée & intégrée avec supports inédits* disponible (+500 DA)."
         if cyc_id == "cycle_moyen":
-            upsell_txt = "Je vous rajoute les devoirs & examens (+500 DA), les TD ou les flashcards ?"
+            upsell_txt = f"{inedit_pitch} Je vous rajoute les devoirs & examens (+500 DA), les TD ou les flashcards ?".strip()
         elif cyc_id == "cycle_primaire":
             upsell_txt = "Je vous rajoute les devoirs & examens (+500 DA) ou les flashcards ?"
-        elif is_lycee_lang:
-            upsell_txt = "Je vous rajoute les devoirs & examens (+500 DA) ?"
         else:
-            upsell_txt = "Je vous rajoute les devoirs & examens (+500 DA) ?"
+            upsell_txt = f"{inedit_pitch} Je vous rajoute les devoirs & examens (+500 DA) ?".strip()
         anchor = f"Pack fiches annuel : *{item['price_dzd']} DA* (moins de 6 DA/jour, prêt pour l'Inspecteur). {upsell_txt}"
         if limit_reached:
             body_text = f"Vous avez déjà reçu vos {max_s} échantillons gratuits. {anchor}"
@@ -6896,12 +6931,10 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         else {"matiere_id": None, "cycle_id": None, "annee_id": None, "is_active": False, "source": ""}
     )
 
-    # Pas d'escalade humaine automatique : le bot gère 100% du closing sauf demande explicite du client (act_help_human)
+    # Mode LLM-First : on n'intercepte en déterministe que la demande explicite d'humain ou de RIP/paiement
     if not clicked_id and text_body:
         inferred_id = _resolve_deterministic_action(text_body, state)
-        if inferred_id == "act_help_human":
-            clicked_id = "act_help_human"
-        elif inferred_id and not ad_intent.get("matiere_id") and not ad_intent.get("annee_id"):
+        if inferred_id in ("act_help_human", "act_buy_now"):
             clicked_id = inferred_id
 
     if clicked_id == "act_help_human":
@@ -6977,48 +7010,18 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
         if det_ann:
             new_draft["annee_id"] = det_ann
 
-        # Si uniquement l'année/niveau est donné (ex: "3AS") -> demander simplement la matière souhaitée
-        if not det_mat and det_cyc:
-            db.update_session(phone, state="ASK_SUBJECT_YEAR", draft_item=new_draft, conversation_id=conv_id, last_welcome_at=now, lang=user_lang)
-            lvl_txt = det_ann.replace("an_", "").upper() if det_ann else get_cycle_label(det_cyc, user_lang)
-            ask_mat = {
-                "fr": f"Très bien pour *{lvl_txt}*. *Pour quelle matière* souhaitez-vous recevoir votre échantillon gratuit (.docx) ?",
-                "en": f"Great, noted *{lvl_txt}*. *Which subject* would you like to receive a free sample (.docx) for?",
-                "ar": f"ممتاز، تم تسجيل *{lvl_txt}*. *ما هي المادة* التي ترغب في استلام عينة مجانية (.docx) لها؟",
-            }.get(user_lang)
-            await wa.send_text(conv_id, ask_mat)
-            return
-
-        mat_label = get_subject_label(det_mat, user_lang)
-        t_credit = get_teacher_credit_line(det_mat, cfg, annee_id=det_ann or "", lang=user_lang)
-        banner_head = {
-            "fr": f"*Matière détectée : {mat_label}*",
-            "en": f"*Detected subject: {mat_label}*",
-            "ar": f"*تم التعرف تلقائياً على مادتك : {mat_label}*",
-        }.get(user_lang)
-        banner = banner_head + (f"\n{t_credit}" if t_credit else "")
-
-        if det_cyc and det_ann:
+        db.update_session(phone, draft_item=new_draft, conversation_id=conv_id, lang=user_lang)
+        draft = new_draft
+        if det_mat and det_cyc and det_ann:
             req_codes, main_rc = detect_requested_resource_codes(text_body)
             item_type = "type_standalone_supp" if main_rc == "04" else "type_annee"
             supps = ["supp_examens_distrib"] if main_rc == "04" else []
             sp = _detect_fiche_style_preference(text_body) or ""
             item = build_catalog_item(det_cyc, det_mat, det_ann, item_type, selected_supplements=supps, style_pref=sp)
-            item["allowed_resource_codes"] = req_codes
+            if main_rc != "02":
+                item["allowed_resource_codes"] = req_codes
             await send_preview_and_confirm_buttons(phone, conv_id, item, lang=user_lang)
             return
-        if det_cyc:
-            db.update_session(phone, state="SELECT_ANNEE", draft_item=new_draft, conversation_id=conv_id, last_welcome_at=now, lang=user_lang)
-            await send_annee_menu(conv_id, det_cyc, det_mat, ai_prefix=banner, lang=user_lang)
-            return
-        db.update_session(phone, state="ASK_SUBJECT_YEAR", draft_item=new_draft, conversation_id=conv_id, last_welcome_at=now, lang=user_lang)
-        ask_year_txt = {
-            "fr": f"{banner}\n\n*Pour quelle année / niveau* souhaitez-vous recevoir votre échantillon gratuit (.docx) ?\n_(Exemples : 3AP, 4AP, 5AP, 1AM à 4AM, 1AS à 3AS)_",
-            "en": f"{banner}\n\n*Which grade / year* would you like to receive a free sample (.docx) for?\n_(Examples: 3AP–5AP, 1AM–4AM, 1AS–3AS)_",
-            "ar": f"{banner}\n\n*لأي سنة أو مستوى دراسي* ترغب في استلام عينة مجانية (.docx)؟\n_(مثال : 4 ابتدائي، 4 متوسط، 3 ثانوي)_",
-        }.get(user_lang)
-        await wa.send_text(conv_id, ask_year_txt)
-        return
 
     # ---------- B. PARCOURS ENSEIGNANT & SAV ----------
     if state == "PAD_WAIT_EMAIL" and text_body and not clicked_id:
@@ -7295,15 +7298,7 @@ async def process_zernio_incoming_event(payload: Dict[str, Any]) -> None:
             await send_preview_and_confirm_buttons(phone, conv_id, item_sp, ai_prefix=f"Voici un échantillon ({lbl_sp}) :", lang=user_lang)
             return
 
-        # 2. Questions de suivi contextuelles (exames, eamens, devoirs, compositions, prix, word...) en gardant matière/niveau mémorisés
-        f_topic = _detect_followup_topic(text_body)
-        if f_topic:
-            draft["_fail_count"] = 0
-            f_txt, f_btns = _build_contextual_followup_reply(f_topic, draft, lang=user_lang)
-            draft["_chat_history"] = _append_chat_history(hist, "assistant", f_txt)
-            db.update_session(phone, draft_item=draft, conversation_id=conv_id, lang=user_lang)
-            await wa.send_reply_buttons(conv_id, f_txt, f_btns)
-            return
+        # 2. Mode LLM-First : toutes les questions libres passent par le LLM + base de réponses validées
 
         faq_hit = match_instant_faq(text_body, cfg)
         if faq_hit:
